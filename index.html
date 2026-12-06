@@ -1121,15 +1121,19 @@
           Paid: 'مدفوع',
           Failed: 'فشل الدفع',
           Refunded: 'مسترد',
+          'Partially Refunded': 'مسترد جزئياً',
           Approved: 'معتمد',
           Suspended: 'موقوف',
+          Inactive: 'غير نشط',
           Rejected: 'مرفوض',
           Open: 'مفتوحة',
           'In Progress': 'قيد المعالجة',
           Resolved: 'تم الحل',
           Closed: 'مغلقة',
           Available: 'متاحة',
-          Maintenance: 'صيانة'
+          Occupied: 'مشغولة',
+          Maintenance: 'صيانة',
+          'Out of Service': 'خارج الخدمة'
         }
       },
       en: {
@@ -1187,14 +1191,18 @@
           Paid: 'Paid',
           Failed: 'Failed',
           Refunded: 'Refunded',
+          'Partially Refunded': 'Partially Refunded',
           Approved: 'Approved',
           Suspended: 'Suspended',
+          Inactive: 'Inactive',
           Rejected: 'Rejected',
           Open: 'Open',
           'In Progress': 'In Progress',
           Resolved: 'Resolved',
           Closed: 'Closed',
           Available: 'Available',
+          Occupied: 'Occupied',
+          'Out of Service': 'Out of Service',
           Maintenance: 'Maintenance'
         }
       }
@@ -1477,6 +1485,11 @@
         if (DB.hotels.some(hotel => hotel.id === hotelId)) managed.add(hotelId);
       });
       return managed;
+    }
+
+    function canManageHotel(hotelId) {
+      if (!state.currentUser || !['HOTEL_MANAGER', 'SUPER_ADMIN'].some(role => state.currentUser.roles.includes(role))) return false;
+      return state.currentUser.roles.includes('SUPER_ADMIN') || getManagedHotelIds(state.currentUser).has(hotelId);
     }
 
     const AuthService = {
@@ -2084,19 +2097,43 @@
       }));
       normalized.settings.customPages = Array.isArray(normalized.settings.customPages) ? normalized.settings.customPages : [];
       normalized.users = [];
+      normalized.bookings = (Array.isArray(data.bookings) ? data.bookings : defaults.bookings)
+        .filter(booking => booking && typeof booking === 'object');
       normalized.contactMessages = Array.isArray(data.contactMessages) ? data.contactMessages.filter(message => message && typeof message === 'object') : [];
       normalized.settings.aboutTeam = Array.isArray(normalized.settings.aboutTeam) ? normalized.settings.aboutTeam : [];
       normalized.hotels = (Array.isArray(data.hotels) ? data.hotels : defaults.hotels).filter(hotel => hotel && typeof hotel === 'object').map(hotel => ({
         ...hotel,
         images: (Array.isArray(hotel.images) ? hotel.images : []).map(sanitizeURL),
         amenities: Array.isArray(hotel.amenities) ? hotel.amenities : [],
+        pricingRules: Array.isArray(hotel.pricingRules) ? hotel.pricingRules.filter(rule => rule && typeof rule === 'object') : [],
+        maintenancePeriods: Array.isArray(hotel.maintenancePeriods) ? hotel.maintenancePeriods.filter(period => period && typeof period === 'object') : [],
         roomTypes: (Array.isArray(hotel.roomTypes) ? hotel.roomTypes : []).filter(room => room && typeof room === 'object').map(room => ({
           ...room,
           category: room.category || (room.catalogId === 'rt-ste' || room.catalogId === 'rt-fam' ? 'Suite' : 'Room'),
           photos: (Array.isArray(room.photos) ? room.photos : (room.photo ? [room.photo] : [])).map(sanitizeURL),
           photo: sanitizeURL(room.photo),
-          physicalRooms: Array.isArray(room.physicalRooms) ? room.physicalRooms : []
+          isActive: room.isActive !== false,
+          amenities: Array.isArray(room.amenities) ? room.amenities : [],
+          physicalRooms: Array.isArray(room.physicalRooms) ? room.physicalRooms.map(physicalRoom => ({
+            ...physicalRoom,
+            status: ['Available', 'Occupied', 'Maintenance', 'Out of Service'].includes(physicalRoom.status) ? physicalRoom.status : 'Available'
+          })) : [],
+          inventoryCapacity: (() => {
+            const storedCapacity = Number(room.inventoryCapacity);
+            if (Number.isFinite(storedCapacity) && storedCapacity >= 0) return storedCapacity;
+            const legacyReservations = normalized.bookings.filter(booking => {
+              if (!/^bk-\d{10,}$/.test(String(booking.id || ''))
+                || booking.hotelId !== hotel.id || booking.roomTypeId !== room.id) return false;
+              if (booking.bookingStatus !== 'Cancelled') return true;
+              return (Array.isArray(data.auditLogs) ? data.auditLogs : []).some(log =>
+                log.action === 'MANAGER_BOOKING_CANCEL' && log.entity === booking.reference);
+            }).reduce((total, booking) => total + Math.max(0, Number(booking.roomQuantity) || 0), 0);
+            return Math.max(0, Number(room.totalInventory) || 0) + legacyReservations;
+          })()
         }))
+      }));
+      normalized.hotels.forEach(hotel => hotel.roomTypes.forEach(room => {
+        room.totalInventory = room.inventoryCapacity;
       }));
       return normalized;
     }
@@ -2228,6 +2265,10 @@
       managerTab: 'overview',
       managerHotelId: 'h-1',
       managerAnalyticsHotelId: 'all',
+      managerBookingFilters: { search: '', status: 'All', payment: 'All', checkInFrom: '', checkOutTo: '', roomType: 'All', sort: 'date' },
+      managerSelectedBookingId: '',
+      managerCalendarDate: '',
+      managerCalendarMode: 'month',
       adminAnalyticsHotelId: 'all',
       temporaryPasswordError: '',
       roomEditId: null,
@@ -2392,7 +2433,7 @@
     async function addHotelGalleryUpload(event, hotelId) {
       const file = event.target.files && event.target.files[0];
       event.target.value = '';
-      if (!file) return;
+      if (!file || !canManageHotel(hotelId)) return;
       try {
         const hotel = DB.hotels.find(item => item.id === hotelId);
         const image = await compressImageFile(file);
@@ -2668,17 +2709,119 @@
       return true;
     }
 
+    function parseStayDate(value) {
+      const text = String(value || '').trim();
+      let parts = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!parts) {
+        const displayParts = text.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+        if (!displayParts) return null;
+        parts = [text, displayParts[3], displayParts[2], displayParts[1]];
+      }
+      const year = Number(parts[1]);
+      const month = Number(parts[2]);
+      const day = Number(parts[3]);
+      const date = new Date(Date.UTC(year, month - 1, day));
+      return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+        ? date : null;
+    }
+
+    function stayDateToISO(date) {
+      return date ? date.toISOString().slice(0, 10) : '';
+    }
+
+    function getTodayISO() {
+      const today = new Date();
+      return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    }
+
+    function addStayDays(value, days) {
+      const date = parseStayDate(value);
+      if (!date) return '';
+      date.setUTCDate(date.getUTCDate() + days);
+      return stayDateToISO(date);
+    }
+
+    function isValidStayRange(checkIn, checkOut, allowPast = false) {
+      const start = parseStayDate(checkIn);
+      const end = parseStayDate(checkOut);
+      return !!start && !!end && end > start && (allowPast || checkIn >= getTodayISO());
+    }
+
     function calcNights(inStr, outStr) {
-      const d1 = new Date(inStr);
-      const d2 = new Date(outStr);
-      const diff = Math.round((d2 - d1) / (1000 * 60 * 60 * 24));
-      return diff > 0 ? diff : 1;
+      const start = parseStayDate(inStr);
+      const end = parseStayDate(outStr);
+      return start && end && end > start ? Math.round((end - start) / 86400000) : 0;
     }
 
     function formatDisplayDate(isoStr) {
-      if (!isoStr || !isoStr.includes('-')) return isoStr;
-      const [y, m, d] = isoStr.split('-');
-      return `${d}/${m}/${y}`;
+      const date = parseStayDate(isoStr);
+      if (!date) return String(isoStr || '');
+      return `${String(date.getUTCDate()).padStart(2, '0')}/${String(date.getUTCMonth() + 1).padStart(2, '0')}/${date.getUTCFullYear()}`;
+    }
+
+    function formatLongStayDate(value, isAr = state.lang === 'ar') {
+      const date = parseStayDate(value);
+      return date ? new Intl.DateTimeFormat(isAr ? 'ar-EG' : 'en-GB', {
+        day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'
+      }).format(date) : '';
+    }
+
+    function dateRangesOverlap(startA, endA, startB, endB) {
+      const aStart = parseStayDate(startA);
+      const aEnd = parseStayDate(endA);
+      const bStart = parseStayDate(startB);
+      const bEnd = parseStayDate(endB);
+      return !!aStart && !!aEnd && !!bStart && !!bEnd && aStart < bEnd && bStart < aEnd;
+    }
+
+    function isActiveReservation(booking) {
+      if (!booking || !['Confirmed', 'Pending'].includes(booking.bookingStatus)) return false;
+      if (booking.paymentMethod === 'Online Simulated'
+        && ['Pending', 'Failed'].includes(booking.paymentStatus)
+        && Number(booking.holdExpiresAt) > 0 && Date.now() > Number(booking.holdExpiresAt)) return false;
+      return true;
+    }
+
+    function isPhysicalRoomUnavailable(hotel, roomType, physicalRoom, checkIn, checkOut) {
+      if (physicalRoom.status === 'Out of Service') return true;
+      const periods = (hotel.maintenancePeriods || []).filter(period =>
+        period.roomTypeId === roomType.id && (!period.roomNo || period.roomNo === physicalRoom.roomNo)
+        && dateRangesOverlap(checkIn, checkOut, period.startDate, addStayDays(period.endDate, 1)));
+      if (periods.length) return true;
+      if (physicalRoom.status === 'Maintenance') return true;
+      if (physicalRoom.status !== 'Occupied') return false;
+      return !DB.bookings.some(booking => booking.hotelId === hotel.id && booking.roomTypeId === roomType.id
+        && isActiveReservation(booking) && (booking.assignedRoomNos || []).includes(physicalRoom.roomNo)
+        && dateRangesOverlap(checkIn, checkOut, booking.checkIn, booking.checkOut));
+    }
+
+    function getAvailableRoomCount(hotel, roomType, checkIn, checkOut, excludeBookingId = null) {
+      if (!hotel || !roomType || roomType.isActive === false || !isValidStayRange(checkIn, checkOut)) return 0;
+      const capacityValue = Number(roomType.inventoryCapacity ?? roomType.totalInventory);
+      const capacity = Number.isFinite(capacityValue) ? Math.max(0, Math.floor(capacityValue)) : 0;
+      const unavailableRooms = (roomType.physicalRooms || []).filter(physicalRoom =>
+        isPhysicalRoomUnavailable(hotel, roomType, physicalRoom, checkIn, checkOut)).length;
+      const maintenanceCapacity = Math.max(0, capacity - Math.min(capacity, unavailableRooms));
+      const reservedRooms = DB.bookings.filter(booking => booking.id !== excludeBookingId
+        && booking.hotelId === hotel.id && booking.roomTypeId === roomType.id && isActiveReservation(booking)
+        && dateRangesOverlap(checkIn, checkOut, booking.checkIn, booking.checkOut))
+        .reduce((total, booking) => total + Math.max(0, Number(booking.roomQuantity) || 0), 0);
+      return Math.max(0, maintenanceCapacity - reservedRooms);
+    }
+
+    function getRoomNightlyRates(hotel, roomType, checkIn, checkOut) {
+      const nights = calcNights(checkIn, checkOut);
+      if (!nights) return [];
+      const start = parseStayDate(checkIn);
+      return Array.from({ length: nights }, (_, index) => {
+        const night = new Date(start);
+        night.setUTCDate(night.getUTCDate() + index);
+        const isoDate = stayDateToISO(night);
+        const rule = (hotel.pricingRules || []).find(item => item.roomTypeId === roomType.id
+          && item.startDate <= isoDate && isoDate <= item.endDate);
+        const rate = rule ? Number(rule.nightlyPrice) : Number(roomType.basePrice) * Number(hotel.specialMultiplier || 1);
+        return Number.isFinite(rate) ? Math.round(rate) : 0;
+      });
     }
 
     /* ==========================================================================
@@ -2972,11 +3115,11 @@
           </div>
           <div class="field-group">
             <label>${t('checkIn')}</label>
-            <input type="date" class="num" value="${escapeHTML(state.search.checkIn)}" onchange="updateSearchField('checkIn',this.value);" />
+            <input id="search-check-in" type="date" class="num" min="${getTodayISO()}" value="${escapeHTML(state.search.checkIn)}" onchange="updateSearchField('checkIn',this.value,this);" />
           </div>
           <div class="field-group">
             <label>${t('checkOut')}</label>
-            <input type="date" class="num" value="${escapeHTML(state.search.checkOut)}" onchange="updateSearchField('checkOut',this.value);" />
+            <input id="search-check-out" type="date" class="num" min="${addStayDays(state.search.checkIn, 1)}" value="${escapeHTML(state.search.checkOut)}" onchange="updateSearchField('checkOut',this.value,this);" />
           </div>
           <div class="field-group">
             <label>${t('guestsRooms')}</label>
@@ -3035,7 +3178,7 @@
       refreshSearchResults();
     }
 
-    function updateSearchField(field, value) {
+    function updateSearchField(field, value, input = null) {
       if (['adults', 'children', 'rooms'].includes(field)) {
         const count = Number(validateAndSanitizeInput(value, 'number'));
         const limits = { adults: [1, 6], children: [0, 4], rooms: [1, 5] };
@@ -3043,13 +3186,26 @@
         state.search[field] = count;
       } else if (field === 'checkIn' || field === 'checkOut') {
         const date = validateAndSanitizeInput(value, 'date');
-        if (!date) return;
-        const otherDate = field === 'checkIn' ? state.search.checkOut : state.search.checkIn;
-        if (otherDate && (field === 'checkIn' ? date >= otherDate : date <= otherDate)) {
-          showToast('يجب أن يكون تاريخ المغادرة بعد الوصول.', 'Check-out must be after check-in.');
+        if (!date) {
+          if (input) input.value = state.search[field];
+          showToast('اختر تاريخاً صالحاً.', 'Choose a valid date.');
           return;
         }
-        state.search[field] = date;
+        const checkIn = field === 'checkIn' ? date : state.search.checkIn;
+        let checkOut = field === 'checkOut' ? date : state.search.checkOut;
+        if (field === 'checkIn' && checkOut <= date) checkOut = addStayDays(date, 1);
+        if (!isValidStayRange(checkIn, checkOut)) {
+          if (input) input.value = state.search[field];
+          showToast('يجب أن يكون تاريخ الدخول اليوم أو بعده، وتاريخ الخروج بعد الدخول.', 'Check-in must not be in the past and check-out must follow check-in.');
+          return;
+        }
+        state.search.checkIn = checkIn;
+        state.search.checkOut = checkOut;
+        const checkOutInput = document.getElementById('search-check-out');
+        if (checkOutInput) {
+          checkOutInput.value = checkOut;
+          checkOutInput.min = addStayDays(checkIn, 1);
+        }
       } else {
         return;
       }
@@ -3269,10 +3425,12 @@
           if (!match) return false;
         }
         const requestedGuests = state.search.adults + state.search.children;
-        if (!h.roomTypes.some(roomType => roomType.totalInventory >= state.search.rooms
+        const activeRoomTypes = h.roomTypes.filter(roomType => roomType.isActive !== false);
+        if (!activeRoomTypes.some(roomType => getAvailableRoomCount(h, roomType, state.search.checkIn, state.search.checkOut) >= state.search.rooms
           && roomType.maxCapacity * state.search.rooms >= requestedGuests)) return false;
         if (state.search.stars > 0 && h.stars !== state.search.stars) return false;
-        const minP = Math.min(...h.roomTypes.map(rt => rt.basePrice));
+        if (!activeRoomTypes.length) return false;
+        const minP = Math.min(...activeRoomTypes.map(rt => Math.min(...getRoomNightlyRates(h, rt, state.search.checkIn, state.search.checkOut))));
         if (minP > state.search.maxPrice) return false;
         if (state.search.roomCatalogId && !h.roomTypes.some(rt => rt.catalogId === state.search.roomCatalogId)) return false;
         if (state.search.selectedAmenities.length > 0 && !state.search.selectedAmenities.every(a => h.amenities.includes(a))) return false;
@@ -3367,8 +3525,13 @@
                 </div>
               ` : results.map(h => {
                 const city = DB.cities.find(c => c.id === h.cityId);
-                const minNight = Math.min(...h.roomTypes.map(rt => Math.round(rt.basePrice * h.specialMultiplier)));
-                const totalStay = minNight * nights * state.search.rooms;
+                const eligibleRoomTypes = h.roomTypes.filter(roomType => roomType.isActive !== false
+                  && getAvailableRoomCount(h, roomType, state.search.checkIn, state.search.checkOut) >= state.search.rooms
+                  && roomType.maxCapacity * state.search.rooms >= state.search.adults + state.search.children);
+                const minNight = Math.min(...eligibleRoomTypes.flatMap(roomType => getRoomNightlyRates(h, roomType, state.search.checkIn, state.search.checkOut)));
+                const totalStay = Math.min(...eligibleRoomTypes.map(roomType =>
+                  getRoomNightlyRates(h, roomType, state.search.checkIn, state.search.checkOut)
+                    .reduce((sum, rate) => sum + rate, 0) * state.search.rooms));
                 return `
                   <div class="card hotel-horiz">
                     <img src="${safeImageURL(h.images[0])}" alt="${escapeHTML(h.nameEn)}" />
@@ -3508,8 +3671,10 @@
               </div>
             </div>
 
-            ${h.roomTypes.map(rt => {
-              const rate = Math.round(rt.basePrice * h.specialMultiplier);
+            ${h.roomTypes.filter(rt => rt.isActive !== false).map(rt => {
+              const nightlyRates = getRoomNightlyRates(h, rt, state.search.checkIn, state.search.checkOut);
+              const rate = nightlyRates.length ? Math.round(nightlyRates.reduce((sum, item) => sum + item, 0) / nightlyRates.length) : 0;
+              const availableRooms = getAvailableRoomCount(h, rt, state.search.checkIn, state.search.checkOut);
               return `
                 <div class="card" style="padding:16px;margin-bottom:14px;background:var(--beige);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;">
                   <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">
@@ -3521,7 +3686,7 @@
                       <div style="font-size:12.5px;color:var(--warning);font-weight:700;" class="num">
                         ${isAr ? `رسوم الشخص الإضافي: ${fmtMoney(rt.extraGuestFee)} ج.م / ليلة` : `Extra guest fee: ${fmtMoney(rt.extraGuestFee)} EGP / night`}
                       </div>
-                      <span class="badge badge-success num" style="margin-top:4px;">${isAr ? `متاح: ${rt.totalInventory} غرف` : `Available: ${rt.totalInventory} rooms`}</span>
+                      <span class="badge ${availableRooms ? 'badge-success' : 'badge-danger'} num" style="margin-top:4px;">${isAr ? `متاح: ${availableRooms} غرف` : `Available: ${availableRooms} rooms`}</span>
                     </div>
                   </div>
 
@@ -3531,9 +3696,9 @@
                       <div style="font-size:11px;color:var(--ink-muted);">${t('perNight')}</div>
                     </div>
                     <select id="qty-${rt.id}" style="width:74px;">
-                      ${[1,2,3,4,5].filter(n => n <= rt.totalInventory).map(n => `<option value="${n}">${n} ${t('rooms')}</option>`).join('')}
+                      ${[1,2,3,4,5].filter(n => n <= availableRooms).map(n => `<option value="${n}" ${n === Math.min(state.search.rooms, availableRooms) ? 'selected' : ''}>${n} ${t('rooms')}</option>`).join('')}
                     </select>
-                    <button class="btn btn-gold" onclick="startBooking(${safeInlineArgument(h.id)}, ${safeInlineArgument(rt.id)})">${t('bookNow')}</button>
+                    <button class="btn btn-gold" ${availableRooms ? '' : 'disabled'} onclick="startBooking(${safeInlineArgument(h.id)}, ${safeInlineArgument(rt.id)})">${availableRooms ? t('bookNow') : (isAr ? 'غير متاح' : 'Unavailable')}</button>
                   </div>
                 </div>
               `;
@@ -3604,15 +3769,24 @@
       const rt = h?.roomTypes.find(x => x.id === roomTypeId);
       const checkIn = validateAndSanitizeInput(state.search.checkIn, 'date');
       const checkOut = validateAndSanitizeInput(state.search.checkOut, 'date');
-      if (!h || h.status !== 'Approved' || !rt || !checkIn || !checkOut || checkOut <= checkIn) return;
+      if (!h || h.status !== 'Approved' || !rt || rt.isActive === false) return;
+      if (!isValidStayRange(checkIn, checkOut)) {
+        showToast('اختر تاريخ دخول وخروج صالحين قبل بدء الحجز.', 'Choose valid future check-in and check-out dates before booking.');
+        return;
+      }
       const qty = Number(document.getElementById(`qty-${roomTypeId}`)?.value || 1);
-      if (!Number.isInteger(qty) || qty < 1 || qty > 5 || qty > rt.totalInventory) {
-        showToast('الحد الأقصى 5 غرف لكل حجز', 'Maximum 5 rooms per booking');
+      const availableRooms = getAvailableRoomCount(h, rt, checkIn, checkOut);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 5 || qty > availableRooms) {
+        showToast(`المتاح لهذا النوع خلال التواريخ المحددة ${availableRooms} غرف فقط.`, `Only ${availableRooms} rooms are available for this room type and date range.`);
         return;
       }
       const nights = calcNights(checkIn, checkOut);
       const adults = state.search.adults || 2;
       const children = state.search.children || 0;
+      if (!Number.isInteger(adults) || !Number.isInteger(children) || rt.maxCapacity * qty < adults + children) {
+        showToast('سعة الغرفة المحددة لا تكفي لعدد النزلاء.', 'The selected room capacity is too small for this party.');
+        return;
+      }
       const guests = [];
       for (let i = 0; i < adults; i++) {
         guests.push({ name: i === 0 ? (state.lang === 'ar' ? state.currentUser.name : state.currentUser.nameEn) : '', type: 'Adult' });
@@ -3641,16 +3815,26 @@
 
     function computeDraftPricing(draft) {
       const h = DB.hotels.find(x => x.id === draft.hotelId);
-      const rt = h.roomTypes.find(x => x.id === draft.roomTypeId);
-      const nightlyRate = Math.round(rt.basePrice * h.specialMultiplier);
-      const baseRateTotal = nightlyRate * draft.roomQuantity * draft.nights;
+      const rt = h?.roomTypes.find(x => x.id === draft.roomTypeId);
+      if (!h || !rt || rt.isActive === false || !isValidStayRange(draft.checkIn, draft.checkOut, true)) {
+        throw new Error('The booking draft contains an invalid hotel, room type, or stay date range.');
+      }
+      const nightlyRates = getRoomNightlyRates(h, rt, draft.checkIn, draft.checkOut);
+      const nights = nightlyRates.length;
+      const nightlyRate = nights ? Math.round(nightlyRates.reduce((sum, rate) => sum + rate, 0) / nights) : 0;
+      const baseRateTotal = nightlyRates.reduce((sum, rate) => sum + rate, 0) * draft.roomQuantity;
 
       // Determine how many children exceed hotel adult age threshold
-      const refYear = new Date(draft.checkIn).getFullYear();
       let adultEquivCount = draft.adults;
       draft.guests.filter(g => g.type === 'Child').forEach(ch => {
         if (ch.dob) {
-          const age = refYear - new Date(ch.dob).getFullYear();
+          const birthDate = parseStayDate(ch.dob);
+          const checkInDate = parseStayDate(draft.checkIn);
+          const age = birthDate && checkInDate
+            ? checkInDate.getUTCFullYear() - birthDate.getUTCFullYear()
+              - (checkInDate.getUTCMonth() < birthDate.getUTCMonth()
+                || (checkInDate.getUTCMonth() === birthDate.getUTCMonth() && checkInDate.getUTCDate() < birthDate.getUTCDate()) ? 1 : 0)
+            : 0;
           if (age >= h.childAdultAge) adultEquivCount++;
         }
       });
@@ -3658,14 +3842,14 @@
       const totalBaseCap = rt.baseCapacity * draft.roomQuantity;
       const totalMaxCap = rt.maxCapacity * draft.roomQuantity;
       const extraGuests = Math.max(0, adultEquivCount - totalBaseCap);
-      const extraGuestTotal = extraGuests * rt.extraGuestFee * draft.nights;
+      const extraGuestTotal = extraGuests * rt.extraGuestFee * nights;
 
       const subtotal = baseRateTotal + extraGuestTotal;
       const taxAmount = Math.round(subtotal * (h.taxPercent / 100));
       const serviceFeeAmount = Math.round(subtotal * (h.serviceFeePercent / 100));
       const finalTotal = subtotal + taxAmount + serviceFeeAmount;
 
-      return { h, rt, nightlyRate, baseRateTotal, totalBaseCap, totalMaxCap, extraGuests, extraGuestTotal, taxAmount, serviceFeeAmount, finalTotal };
+      return { h, rt, nightlyRate, nightlyRates, nights, totalBaseCap, totalMaxCap, extraGuests, extraGuestTotal, taxAmount, serviceFeeAmount, finalTotal };
     }
 
     function renderBookingView() {
@@ -3786,12 +3970,32 @@
                 ${isAr ? 'ملخص الحجز والأسعار (EGP)' : 'Booking & Pricing Summary'}
               </h3>
               <div style="font-weight:800;color:var(--navy);margin-bottom:4px;">${escapeHTML(isAr ? p.h.nameAr : p.h.nameEn)}</div>
+              <div style="font-size:13px;margin-bottom:8px;"><strong>${isAr ? 'نوع الغرفة:' : 'Room type:'}</strong> ${escapeHTML(isAr ? p.rt.nameAr : p.rt.nameEn)}</div>
+              <div style="font-size:13px;margin-bottom:8px;"><strong>${isAr ? 'عدد الغرف:' : 'Rooms:'}</strong> ${d.roomQuantity} · <strong>${isAr ? 'النزلاء:' : 'Guests:'}</strong> ${d.adults + d.children} (${d.adults} ${t('adults')}, ${d.children} ${t('children')})</div>
+              <div class="grid-2" style="margin-bottom:8px;">
+                <div class="field-group">
+                  <label>${t('checkIn')}</label>
+                  <input id="draft-check-in" type="date" class="num" min="${getTodayISO()}" value="${escapeHTML(d.checkIn)}" ${d.confirmedBooking ? 'disabled' : ''} onchange="updateDraftDates('checkIn',this.value,this);" />
+                </div>
+                <div class="field-group">
+                  <label>${t('checkOut')}</label>
+                  <input id="draft-check-out" type="date" class="num" min="${addStayDays(d.checkIn, 1)}" value="${escapeHTML(d.checkOut)}" ${d.confirmedBooking ? 'disabled' : ''} onchange="updateDraftDates('checkOut',this.value,this);" />
+                </div>
+              </div>
               <div class="num" style="font-size:12.5px;color:var(--ink-muted);margin-bottom:12px;">
-                ${formatDisplayDate(d.checkIn)} → ${formatDisplayDate(d.checkOut)} (${d.nights} ${isAr ? 'ليالٍ' : 'nights'})
+                ${isAr ? `تاريخ الدخول: ${formatLongStayDate(d.checkIn, true)}<br>تاريخ الخروج: ${formatLongStayDate(d.checkOut, true)}<br>مدة الإقامة: ${p.nights} ${p.nights === 1 ? 'ليلة' : 'ليالٍ'}` : `Check-in: ${formatLongStayDate(d.checkIn, false)}<br>Check-out: ${formatLongStayDate(d.checkOut, false)}<br>Stay: ${p.nights} ${p.nights === 1 ? 'night' : 'nights'}`}
               </div>
               <div style="display:flex;flex-direction:column;gap:8px;font-size:13px;border-block:1px solid var(--border);padding:12px 0;margin-bottom:12px;">
                 <div style="display:flex;justify-content:space-between;">
-                  <span>${d.roomQuantity} × ${escapeHTML(isAr ? p.rt.nameAr : p.rt.nameEn)}</span>
+                    <span>${isAr ? 'متوسط سعر الليلة' : 'Average price per night'} × ${d.roomQuantity}</span>
+                  <strong class="num">${fmtMoney(p.nightlyRate)} ${t('egp')}</strong>
+                </div>
+                  <details style="font-size:12px;">
+                    <summary style="cursor:pointer;font-weight:700;">${isAr ? 'تفصيل السعر لكل ليلة' : 'Nightly rate breakdown'}</summary>
+                    ${p.nightlyRates.map((rate, index) => `<div style="display:flex;justify-content:space-between;padding:3px 0;"><span>${escapeHTML(formatLongStayDate(addStayDays(d.checkIn, index), isAr))}</span><span class="num">${fmtMoney(rate)} ${t('egp')}</span></div>`).join('')}
+                  </details>
+                <div style="display:flex;justify-content:space-between;">
+                  <span>${isAr ? `الإقامة (${p.nights} ليالٍ)` : `Room stay (${p.nights} nights)`}</span>
                   <strong class="num">${fmtMoney(p.baseRateTotal)} ${t('egp')}</strong>
                 </div>
                 ${p.extraGuestTotal > 0 ? `
@@ -3809,6 +4013,7 @@
                   <strong class="num">${fmtMoney(p.serviceFeeAmount)} ${t('egp')}</strong>
                 </div>
               </div>
+              <div style="font-size:13px;margin-bottom:10px;"><strong>${isAr ? 'طريقة الدفع:' : 'Payment method:'}</strong> ${d.paymentMethod === 'Online Simulated' ? (isAr ? 'دفع إلكتروني محاكى' : 'Simulated online payment') : (isAr ? 'الدفع في الفندق' : 'Pay at hotel')}</div>
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong style="font-size:15px;">${isAr ? 'الإجمالي النهائي:' : 'Total Amount:'}</strong>
                 <span class="num" style="font-size:21px;font-weight:900;color:var(--navy);">${fmtMoney(p.finalTotal)} <small>${t('egp')}</small></span>
@@ -3817,6 +4022,37 @@
           </div>
         </div>
       `;
+    }
+
+    function updateDraftDates(field, value, input = null) {
+      const draft = state.bookingDraft;
+      if (!draft || draft.confirmedBooking || !['checkIn', 'checkOut'].includes(field)) return;
+      const date = validateAndSanitizeInput(value, 'date');
+      if (!date) {
+        if (input) input.value = draft[field];
+        showToast('اختر تاريخاً صالحاً.', 'Choose a valid date.');
+        return;
+      }
+      const checkIn = field === 'checkIn' ? date : draft.checkIn;
+      let checkOut = field === 'checkOut' ? date : draft.checkOut;
+      if (field === 'checkIn' && checkOut <= date) checkOut = addStayDays(date, 1);
+      if (!isValidStayRange(checkIn, checkOut)) {
+        if (input) input.value = draft[field];
+        showToast('يجب أن يكون تاريخ الدخول اليوم أو بعده، وتاريخ الخروج بعد الدخول.', 'Check-in must not be in the past and check-out must follow check-in.');
+        return;
+      }
+      const hotel = DB.hotels.find(item => item.id === draft.hotelId);
+      const roomType = hotel?.roomTypes.find(item => item.id === draft.roomTypeId);
+      const available = getAvailableRoomCount(hotel, roomType, checkIn, checkOut);
+      if (available < draft.roomQuantity) {
+        if (input) input.value = draft[field];
+        showToast(`المتاح خلال هذه التواريخ ${available} غرف فقط.`, `Only ${available} rooms are available for these dates.`);
+        return;
+      }
+      draft.checkIn = checkIn;
+      draft.checkOut = checkOut;
+      draft.nights = calcNights(checkIn, checkOut);
+      render();
     }
 
     function updateDraftGuests(adults, children) {
@@ -3834,6 +4070,13 @@
 
     function proceedToStep3() {
       const d = state.bookingDraft;
+      const hotel = DB.hotels.find(item => item.id === d?.hotelId);
+      const roomType = hotel?.roomTypes.find(item => item.id === d?.roomTypeId);
+      if (!d || !isValidStayRange(d.checkIn, d.checkOut)
+        || getAvailableRoomCount(hotel, roomType, d.checkIn, d.checkOut) < d.roomQuantity) {
+        showToast('التواريخ أو عدد الغرف لم تعد متاحة. حدّث اختيارك قبل المتابعة.', 'The dates or room quantity are no longer available. Update your selection before continuing.');
+        return;
+      }
       if (!d || d.guests.some(guest => {
         const name = validateAndSanitizeInput(guest.name, 'name');
         if (!name) return true;
@@ -3841,6 +4084,11 @@
         return false;
       })) {
         showToast('يرجى إدخال أسماء صحيحة لجميع النزلاء.', 'Enter valid names for every guest.');
+        return;
+      }
+      const pricing = computeDraftPricing(d);
+      if (d.adults < 1 || d.children < 0 || d.adults + d.children > pricing.totalMaxCap) {
+        showToast('عدد النزلاء يتجاوز سعة الغرفة المحددة.', 'The number of guests exceeds the selected room capacity.');
         return;
       }
       if (d.guests.some(guest => guest.type === 'Child' && !validateAndSanitizeInput(guest.dob, 'date'))) {
@@ -3930,6 +4178,15 @@
         }
       } else {
         if (!state.bookingDraft || state.bookingDraft.paymentMethod !== 'Online Simulated') return;
+        const draft = state.bookingDraft;
+        const hotel = DB.hotels.find(item => item.id === draft.hotelId);
+        const roomType = hotel?.roomTypes.find(item => item.id === draft.roomTypeId);
+        if (!isValidStayRange(draft.checkIn, draft.checkOut)
+          || getAvailableRoomCount(hotel, roomType, draft.checkIn, draft.checkOut) < draft.roomQuantity) {
+          showToast('لم تعد الغرف متاحة خلال التواريخ المحددة.', 'The selected rooms are no longer available for these dates.');
+          render();
+          return;
+        }
         if (Date.now() > state.bookingDraft.holdExpiresAt) {
           showToast('انتهت مهلة الـ 30 دقيقة للحجز، يرجى البدء من جديد', 'The 30-minute hold expired. Please start a new booking.');
           return;
@@ -4016,17 +4273,31 @@
         showToast('تعذر التحقق من بيانات الحجز.', 'Unable to validate booking details.');
         return;
       }
-      const p = computeDraftPricing(d);
+      const hotel = DB.hotels.find(item => item.id === d.hotelId);
+      const roomType = hotel?.roomTypes.find(item => item.id === d.roomTypeId);
+      if (!isValidStayRange(d.checkIn, d.checkOut)
+        || getAvailableRoomCount(hotel, roomType, d.checkIn, d.checkOut) < d.roomQuantity) {
+        showToast('لم تعد الغرف متاحة خلال التواريخ المحددة.', 'The selected rooms are no longer available for these dates.');
+        return;
+      }
+      let p;
+      try {
+        p = computeDraftPricing(d);
+      } catch (error) {
+        showToast('تعذر احتساب سعر الحجز. تحقق من الفندق والغرفة والتواريخ.', 'Unable to calculate the booking price. Check the hotel, room type, and dates.');
+        return;
+      }
       if (d.paymentMethod === 'Online Simulated' && Date.now() > d.holdExpiresAt) {
         showToast('انتهت مهلة الـ 30 دقيقة للحجز، يرجى البدء من جديد', 'The 30-minute hold expired. Please start a new booking.');
+        return;
+      }
+      if (d.adults < 1 || d.children < 0 || d.adults + d.children > p.totalMaxCap) {
+        showToast('عدد النزلاء يتجاوز سعة الغرفة المحددة.', 'The number of guests exceeds the selected room capacity.');
         return;
       }
       const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
       let ref = 'STY-';
       for (let i = 0; i < 6; i++) ref += chars[Math.floor(Math.random() * chars.length)];
-
-      // Reserve inventory at Room Type level
-      p.rt.totalInventory = Math.max(0, p.rt.totalInventory - d.roomQuantity);
 
       const newBk = {
         id: 'bk-' + Date.now(),
@@ -4044,20 +4315,29 @@
         assignedRoomNos: [],
         checkIn: formatDisplayDate(d.checkIn),
         checkOut: formatDisplayDate(d.checkOut),
-        nights: d.nights,
+        nights: p.nights,
         adults: d.adults,
         children: d.children,
         guests: d.guests,
         baseRateTotal: p.baseRateTotal,
+        pricePerNight: p.nightlyRate,
+        nightlyRateBreakdown: p.nightlyRates.map((rate, index) => ({ date: addStayDays(d.checkIn, index), rate })),
         extraGuestTotal: p.extraGuestTotal,
         taxAmount: p.taxAmount,
+        taxPercent: p.h.taxPercent,
         serviceFeeAmount: p.serviceFeeAmount,
+        serviceFeePercent: p.h.serviceFeePercent,
         finalTotal: p.finalTotal,
         refundDue: 0,
         bookingStatus: 'Confirmed',
+        guestStatus: 'Booked',
         paymentMethod: d.paymentMethod,
         paymentStatus: paymentStatusOverride || (d.paymentMethod === 'Online Simulated' ? 'Paid' : 'Pending'),
         holdExpiresAt: d.holdExpiresAt,
+        refundUnder48hPercent: p.h.refundUnder48hPercent,
+        internalNotes: '',
+        specialRequests: '',
+        activity: [{ action: 'Booking created', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email }],
         policySnapshotAr: `إلغاء مجاني 100% قبل الوصول بـ 48 ساعة. استرداد ${p.h.refundUnder48hPercent}% بعد ذلك.`,
         policySnapshotEn: `Free 100% cancellation >= 48h prior. ${p.h.refundUnder48hPercent}% refund thereafter.`,
         createdAt: new Date().toLocaleDateString('en-GB') + ' ' + new Date().toTimeString().slice(0, 5)
@@ -4074,7 +4354,11 @@
         time: newBk.createdAt,
         read: false
       });
-      saveDB();
+      if (!saveDB()) {
+        DB.bookings.shift();
+        DB.notifications.shift();
+        return;
+      }
       logAudit('CREATE_BOOKING', ref, `${p.h.nameEn} (${d.paymentMethod})`);
       d.confirmedBooking = newBk;
       state.bookingStep = 4;
@@ -4272,7 +4556,7 @@
       return list.map(b => {
         const remSec = b.holdExpiresAt ? Math.max(0, Math.floor((b.holdExpiresAt - Date.now()) / 1000)) : 0;
         const canRetryPay = b.bookingStatus === 'Confirmed' && b.paymentMethod === 'Online Simulated' && (b.paymentStatus === 'Pending' || b.paymentStatus === 'Failed') && remSec > 0;
-        const paymentComplete = ['Paid', 'Refunded'].includes(b.paymentStatus);
+        const paymentComplete = ['Paid', 'Refunded', 'Partially Refunded'].includes(b.paymentStatus);
         const stayComplete = b.bookingStatus === 'Completed';
         return `
           <div style="border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:12px;background:var(--beige);">
@@ -4302,7 +4586,7 @@
               ${canRetryPay ? `
                 <button class="btn btn-gold btn-sm" onclick="retrySimulatedPayment(${safeInlineArgument(b.id)})">💳 ${isAr ? `إتمام الدفع (${Math.floor(remSec/60)} د متبقية)` : `Complete Payment (${Math.floor(remSec/60)}m left)`}</button>
               ` : ''}
-              ${b.bookingStatus === 'Confirmed' ? `
+              ${b.bookingStatus === 'Confirmed' && b.guestStatus !== 'Checked In' ? `
                 <button class="btn btn-outline btn-sm" onclick="openModifyBookingModal(${safeInlineArgument(b.id)})">✏️ ${isAr ? 'تعديل الحجز' : 'Modify'}</button>
                 <button class="btn btn-danger btn-sm" onclick="cancelCustomerBooking(${safeInlineArgument(b.id)})">✖ ${isAr ? 'إلغاء الحجز' : 'Cancel'}</button>
               ` : ''}
@@ -4321,37 +4605,75 @@
 
     function cancelCustomerBooking(bkId) {
       const b = DB.bookings.find(x => x.id === bkId);
-      if (!b) return;
-      // 48h free cancellation rule
+      if (!b || !state.currentUser || b.userId !== state.currentUser.id || b.bookingStatus !== 'Confirmed' || b.guestStatus === 'Checked In') return;
+      const oldStatus = b.bookingStatus;
+      const oldPaymentStatus = b.paymentStatus;
+      const oldRefundDue = b.refundDue;
+      const oldActivity = b.activity;
+      const oldHistory = b.history;
+      const refundPercent = getCancellationRefundPercent(b);
       b.bookingStatus = 'Cancelled';
-      if (b.paymentStatus === 'Paid') {
-        b.paymentStatus = 'Refunded';
-        b.refundDue = b.finalTotal;
+      b.guestStatus = 'Cancelled';
+      if (['Paid', 'Partially Refunded'].includes(b.paymentStatus) && refundPercent > 0) {
+        b.refundDue = Math.round(b.finalTotal * refundPercent / 100);
+        b.paymentStatus = refundPercent === 100 ? 'Refunded' : 'Partially Refunded';
       }
-      const h = DB.hotels.find(x => x.id === b.hotelId);
-      const rt = h?.roomTypes.find(x => x.id === b.roomTypeId);
-      if (rt) rt.totalInventory += b.roomQuantity;
-      saveDB();
-      logAudit('CANCEL_BOOKING', b.reference, 'Customer cancelled booking (100% refund >= 48h)');
+      b.activity = [...(b.activity || []), { action: 'Booking cancelled', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email }];
+      b.history = [...(b.history || []), { action: 'Customer cancellation', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email, previous: { bookingStatus: oldStatus, paymentStatus: oldPaymentStatus, refundDue: oldRefundDue } }];
+      if (!saveDB()) {
+        b.bookingStatus = oldStatus;
+        b.paymentStatus = oldPaymentStatus;
+        b.refundDue = oldRefundDue;
+        b.activity = oldActivity;
+        b.history = oldHistory;
+        return;
+      }
+      logAudit('CANCEL_BOOKING', b.reference, `Customer cancelled booking; refund policy ${refundPercent}%`);
       render();
-      showToast('تم إلغاء الحجز وتسجيل الاسترداد 100%', 'Booking cancelled with 100% refund');
+      showToast(`تم إلغاء الحجز وتسجيل الاسترداد ${refundPercent}%`, `Booking cancelled; refund recorded at ${refundPercent}%`);
+    }
+
+    function getCancellationRefundPercent(booking) {
+      const checkIn = parseStayDate(booking.checkIn);
+      const hoursUntilArrival = checkIn ? (checkIn.getTime() - Date.now()) / 3600000 : 0;
+      if (hoursUntilArrival >= 48) return 100;
+      const savedPercent = Number(booking.refundUnder48hPercent);
+      if (Number.isFinite(savedPercent) && savedPercent >= 0 && savedPercent <= 100) return savedPercent;
+      const englishPolicy = String(booking.policySnapshotEn || '').match(/(\d{1,3})%\s*refund thereafter/i);
+      const arabicPolicy = String(booking.policySnapshotAr || '').match(/استرداد\s*(\d{1,3})%/);
+      const snapshotPercent = Number(englishPolicy?.[1] || arabicPolicy?.[1]);
+      if (Number.isFinite(snapshotPercent) && snapshotPercent >= 0 && snapshotPercent <= 100) return snapshotPercent;
+      const hotel = DB.hotels.find(item => item.id === booking.hotelId);
+      return Math.max(0, Math.min(100, Number(hotel?.refundUnder48hPercent) || 0));
     }
 
     function openModifyBookingModal(bkId) {
       const isAr = state.lang === 'ar';
       const b = DB.bookings.find(x => x.id === bkId);
+      if (!b || !state.currentUser || b.userId !== state.currentUser.id || b.bookingStatus !== 'Confirmed' || b.guestStatus === 'Checked In') return;
+      const hotel = DB.hotels.find(item => item.id === b.hotelId);
+      if (!hotel) return;
       state.modal = `
         <h3 style="font-size:18px;font-weight:800;color:var(--navy);margin-bottom:10px;">${isAr ? `تعديل الحجز ${b.reference}` : `Modify Booking ${b.reference}`}</h3>
         <div class="grid-2" style="margin-bottom:12px;">
           <div class="field-group">
-            <label>${isAr ? 'عدد الليالي الجديد' : 'New Nights Count'}</label>
-            <input type="number" id="mod-nights" min="1" max="30" value="${b.nights}" />
+            <label>${isAr ? 'تاريخ الدخول' : 'Check-in Date'}</label>
+            <input type="date" id="mod-check-in" min="${getTodayISO()}" value="${stayDateToISO(parseStayDate(b.checkIn))}" />
+          </div>
+          <div class="field-group">
+            <label>${isAr ? 'تاريخ الخروج' : 'Check-out Date'}</label>
+            <input type="date" id="mod-check-out" min="${addStayDays(stayDateToISO(parseStayDate(b.checkIn)), 1)}" value="${stayDateToISO(parseStayDate(b.checkOut))}" />
+          </div>
+          <div class="field-group">
+            <label>${isAr ? 'نوع الغرفة' : 'Room Type'}</label>
+            <select id="mod-room-type">${hotel.roomTypes.filter(room => room.isActive !== false).map(room => `<option value="${escapeHtml(room.id)}" ${room.id === b.roomTypeId ? 'selected' : ''}>${escapeHtml(isAr ? room.nameAr : room.nameEn)}</option>`).join('')}</select>
           </div>
           <div class="field-group">
             <label>${isAr ? 'عدد الغرف (الحد الأقصى 5)' : 'Room Quantity (Max 5)'}</label>
             <input type="number" id="mod-qty" min="1" max="5" value="${b.roomQuantity}" />
           </div>
         </div>
+        <p style="font-size:12px;color:var(--ink-muted);margin-bottom:12px;">${isAr ? 'سيتم التحقق من التوفر وإعادة احتساب الأسعار قبل الحفظ.' : 'Availability will be checked and pricing recalculated before saving.'}</p>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
           <button class="btn btn-outline btn-sm" onclick="state.modal=null; render();">${isAr ? 'إلغاء' : 'Cancel'}</button>
           <button class="btn btn-primary btn-sm" onclick="applyBookingModification(${safeInlineArgument(b.id)})">${isAr ? 'حفظ وإعادة احتساب السعر' : 'Save & Recalculate'}</button>
@@ -4362,31 +4684,80 @@
 
     function applyBookingModification(bkId) {
       const b = DB.bookings.find(x => x.id === bkId);
-      const newNights = Number(document.getElementById('mod-nights').value) || b.nights;
-      const newQty = Math.min(5, Math.max(1, Number(document.getElementById('mod-qty').value) || b.roomQuantity));
-      const unitNightly = Math.round(b.baseRateTotal / (b.nights * b.roomQuantity));
-      const newBase = unitNightly * newNights * newQty;
-      const newTax = Math.round(newBase * 0.14);
-      const newSvc = Math.round(newBase * 0.12);
-      const newFinal = newBase + newTax + newSvc;
+      if (!b || !state.currentUser || b.userId !== state.currentUser.id || b.bookingStatus !== 'Confirmed') return;
+      const hotel = DB.hotels.find(item => item.id === b.hotelId);
+      const newRoomTypeId = document.getElementById('mod-room-type')?.value;
+      const roomType = hotel?.roomTypes.find(item => item.id === newRoomTypeId);
+      const newCheckIn = validateAndSanitizeInput(document.getElementById('mod-check-in')?.value, 'date');
+      const newCheckOut = validateAndSanitizeInput(document.getElementById('mod-check-out')?.value, 'date');
+      const newQty = Number(document.getElementById('mod-qty')?.value);
+      if (!hotel || !roomType || !Number.isInteger(newQty) || newQty < 1 || newQty > 5 || !isValidStayRange(newCheckIn, newCheckOut)) {
+        showToast('تحقق من نوع الغرفة والعدد والتواريخ.', 'Check the room type, quantity, and dates.');
+        return;
+      }
+      const nights = calcNights(newCheckIn, newCheckOut);
+      const available = getAvailableRoomCount(hotel, roomType, newCheckIn, newCheckOut, b.id);
+      if (available < newQty || roomType.maxCapacity * newQty < Number(b.adults || 0) + Number(b.children || 0)) {
+        showToast(`التوفر غير كافٍ لهذه الإقامة (المتاح ${available}).`, `Insufficient availability for this stay (${available} available).`);
+        return;
+      }
+      const nightlyRates = getRoomNightlyRates(hotel, roomType, newCheckIn, newCheckOut);
+      const newBase = nightlyRates.reduce((sum, rate) => sum + rate, 0) * newQty;
+      const extraGuests = Math.max(0, Number(b.adults || 0) + Number(b.children || 0) - roomType.baseCapacity * newQty);
+      const newExtraGuestTotal = extraGuests * roomType.extraGuestFee * nights;
+      const taxableAmount = newBase + newExtraGuestTotal;
+      const newTax = Math.round(taxableAmount * hotel.taxPercent / 100);
+      const newSvc = Math.round(taxableAmount * hotel.serviceFeePercent / 100);
+      const newFinal = taxableAmount + newTax + newSvc;
       const oldFinal = b.finalTotal;
-
-      b.nights = newNights;
+      const oldBooking = { ...b, assignedRoomNos: [...(b.assignedRoomNos || [])], history: [...(b.history || [])], activity: [...(b.activity || [])] };
+      const previous = {
+        checkIn: b.checkIn, checkOut: b.checkOut, nights: b.nights,
+        roomTypeId: b.roomTypeId, roomTypeNameAr: b.roomTypeNameAr, roomTypeNameEn: b.roomTypeNameEn,
+        roomQuantity: b.roomQuantity, assignedRoomNos: [...(b.assignedRoomNos || [])],
+        baseRateTotal: b.baseRateTotal, finalTotal: oldFinal
+      };
+      b.history = [...(b.history || []), { action: 'Customer booking modification', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email, previous }];
+      b.checkIn = formatDisplayDate(newCheckIn);
+      b.checkOut = formatDisplayDate(newCheckOut);
+      b.nights = nights;
+      b.roomTypeId = roomType.id;
+      b.roomTypeNameAr = roomType.nameAr;
+      b.roomTypeNameEn = roomType.nameEn;
+      if (roomType.id !== previous.roomTypeId || newQty < previous.assignedRoomNos.length) b.assignedRoomNos = [];
+      else if (previous.assignedRoomNos.some(roomNo => {
+        const physicalRoom = roomType.physicalRooms.find(room => room.roomNo === roomNo);
+        return !physicalRoom || physicalRoom.status !== 'Available'
+          || DB.bookings.some(other => other.id !== b.id && other.hotelId === hotel.id && other.roomTypeId === roomType.id
+            && isActiveReservation(other) && (other.assignedRoomNos || []).includes(roomNo)
+            && dateRangesOverlap(newCheckIn, newCheckOut, other.checkIn, other.checkOut))
+          || (hotel.maintenancePeriods || []).some(period => period.roomTypeId === roomType.id && (!period.roomNo || period.roomNo === roomNo)
+            && dateRangesOverlap(newCheckIn, newCheckOut, period.startDate, addStayDays(period.endDate, 1)));
+      })) b.assignedRoomNos = [];
       b.roomQuantity = newQty;
       b.baseRateTotal = newBase;
+      b.pricePerNight = nights ? Math.round(nightlyRates.reduce((sum, rate) => sum + rate, 0) / nights) : 0;
+      b.nightlyRateBreakdown = nightlyRates.map((rate, index) => ({ date: addStayDays(newCheckIn, index), rate }));
+      b.extraGuestTotal = newExtraGuestTotal;
       b.taxAmount = newTax;
+      b.taxPercent = hotel.taxPercent;
       b.serviceFeeAmount = newSvc;
+      b.serviceFeePercent = hotel.serviceFeePercent;
       b.finalTotal = newFinal;
 
-      if (newFinal > oldFinal && b.paymentStatus === 'Paid') {
+      if (newFinal > oldFinal && ['Paid', 'Partially Refunded'].includes(b.paymentStatus)) {
         b.paymentStatus = 'Pending'; // Requires additional simulated payment
         b.holdExpiresAt = Date.now() + 30 * 60 * 1000;
-      } else if (newFinal < oldFinal && b.paymentStatus === 'Paid') {
-        b.refundDue += (oldFinal - newFinal);
+      } else if (newFinal < oldFinal && ['Paid', 'Partially Refunded'].includes(b.paymentStatus)) {
+        b.refundDue = (Number(b.refundDue) || 0) + oldFinal - newFinal;
       }
 
+      b.activity = [...(b.activity || []), { action: 'Booking dates, room, and price updated', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email }];
+      if (!saveDB()) {
+        Object.assign(b, oldBooking);
+        return;
+      }
       state.modal = null;
-      saveDB();
       logAudit('MODIFY_BOOKING', b.reference, `Recalculated total from ${oldFinal} to ${newFinal} EGP`);
       render();
       showToast('تم تعديل الحجز وإعادة احتساب السعر بنجاح', 'Booking modified & price recalculated');
@@ -4509,13 +4880,18 @@
         showToast('تعذر التحقق من صلاحية الرد أو نص الرسالة.', 'Unable to validate reply permissions or message.');
         return;
       }
+      const oldMessages = [...c.messages];
       c.messages.push({
         senderRole: role,
         senderName: state.currentUser.name,
         text: txt,
         time: new Date().toTimeString().slice(0, 5)
       });
-      saveDB();
+      if (!saveDB()) {
+        c.messages = oldMessages;
+        return;
+      }
+      if (role === 'HOTEL_MANAGER') logAudit('MANAGER_REPLY_COMPLAINT', c.id, 'Replied to a guest complaint');
       render();
     }
 
@@ -4624,16 +5000,14 @@
     }
 
     function calculateHotelAnalytics(hotels, bookings) {
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
+      const today = getTodayISO();
       const revenueBookings = bookings.filter(booking => booking.bookingStatus !== 'Cancelled');
       const roomInventory = hotels.filter(hotel => hotel.status === 'Approved').reduce((total, hotel) =>
-        total + hotel.roomTypes.reduce((count, room) => count + Math.max(0, Number(room.totalInventory) || 0), 0), 0);
-      const occupiedRooms = bookings.filter(booking => ['Confirmed', 'Pending'].includes(booking.bookingStatus)).filter(booking => {
-        const checkIn = parseDashboardBookingDate(booking.checkIn);
-        const checkOut = parseDashboardBookingDate(booking.checkOut);
-        return checkIn && checkOut && checkIn <= today && checkOut > today;
-      }).reduce((total, booking) => total + Math.max(0, Number(booking.roomQuantity) || 0), 0);
+        total + hotel.roomTypes.reduce((count, room) => count + Math.max(0, Number(room.inventoryCapacity ?? room.totalInventory) || 0), 0), 0);
+      const occupiedRooms = bookings.filter(booking => booking.bookingStatus === 'Confirmed' && booking.guestStatus === 'Checked In')
+        .reduce((total, booking) => total + Math.max(0, Number(booking.roomQuantity) || 0), 0);
+      const availableRooms = hotels.filter(hotel => hotel.status === 'Approved').reduce((total, hotel) => total + hotel.roomTypes.reduce((count, room) =>
+        count + getAvailableRoomCount(hotel, room, today, addStayDays(today, 1)), 0), 0);
       const paymentMethods = [...revenueBookings.reduce((methods, booking) => {
         const method = booking.paymentMethod || (state.lang === 'ar' ? 'غير محدد' : 'Unspecified');
         const item = methods.get(method) || { count: 0, revenue: 0 };
@@ -4644,12 +5018,18 @@
       }, new Map())];
       return {
         revenue: revenueBookings.reduce((total, booking) => total + (Number(booking.finalTotal) || 0), 0),
+        totalBookings: bookings.length,
         confirmed: bookings.filter(booking => booking.bookingStatus === 'Confirmed').length,
         pending: bookings.filter(booking => booking.bookingStatus === 'Pending').length,
+        cancelled: bookings.filter(booking => booking.bookingStatus === 'Cancelled').length,
+        arrivalsToday: bookings.filter(booking => booking.bookingStatus === 'Confirmed' && stayDateToISO(parseStayDate(booking.checkIn)) === today).length,
+        departuresToday: bookings.filter(booking => booking.bookingStatus === 'Confirmed' && stayDateToISO(parseStayDate(booking.checkOut)) === today).length,
         occupancy: roomInventory ? Math.min(100, Math.round(occupiedRooms / roomInventory * 100)) : 0,
-        occupiedRooms, roomInventory, revenueBookings, paymentMethods,
+        occupiedRooms, availableRooms, roomInventory, revenueBookings, paymentMethods,
         recentBookings: [...bookings].sort((a, b) => (parseDashboardBookingDate(b.createdAt)?.getTime() || 0)
-          - (parseDashboardBookingDate(a.createdAt)?.getTime() || 0)).slice(0, 5)
+          - (parseDashboardBookingDate(a.createdAt)?.getTime() || 0)).slice(0, 5),
+        upcomingArrivals: bookings.filter(booking => booking.bookingStatus === 'Confirmed' && stayDateToISO(parseStayDate(booking.checkIn)) >= today)
+          .sort((a, b) => (parseStayDate(a.checkIn)?.getTime() || 0) - (parseStayDate(b.checkIn)?.getTime() || 0)).slice(0, 5)
       };
     }
 
@@ -4666,6 +5046,22 @@
       }
       const activeH = myHotels.find(h => h.id === state.managerHotelId) || myHotels[0];
       const myBks = DB.bookings.filter(b => myHotels.some(h => h.id === b.hotelId));
+      const bookingFilters = state.managerBookingFilters;
+      const managerFilteredBookings = myBks.filter(booking => {
+        const search = bookingFilters.search.trim().toLowerCase();
+        const normalizedCheckIn = stayDateToISO(parseStayDate(booking.checkIn));
+        const normalizedCheckOut = stayDateToISO(parseStayDate(booking.checkOut));
+        return (!search || [booking.reference, booking.customerName, booking.customerEmail].some(value => String(value || '').toLowerCase().includes(search)))
+          && (bookingFilters.status === 'All' || booking.bookingStatus === bookingFilters.status)
+          && (bookingFilters.payment === 'All' || booking.paymentStatus === bookingFilters.payment)
+          && (!bookingFilters.checkInFrom || normalizedCheckIn >= bookingFilters.checkInFrom)
+          && (!bookingFilters.checkOutTo || normalizedCheckOut <= bookingFilters.checkOutTo)
+          && (bookingFilters.roomType === 'All' || booking.roomTypeId === bookingFilters.roomType);
+      }).sort((left, right) => {
+        if (bookingFilters.sort === 'amount') return (Number(right.finalTotal) || 0) - (Number(left.finalTotal) || 0);
+        if (bookingFilters.sort === 'status') return String(left.bookingStatus).localeCompare(String(right.bookingStatus));
+        return (parseStayDate(right.checkIn)?.getTime() || 0) - (parseStayDate(left.checkIn)?.getTime() || 0);
+      });
       const myCmps = DB.complaints.filter(c => myHotels.some(h => h.id === c.hotelId));
       const myRevs = DB.reviews.filter(r => r.hotelId === activeH.id);
       const analyticsHotels = state.managerAnalyticsHotelId === 'all' || !myHotels.some(hotel => hotel.id === state.managerAnalyticsHotelId)
@@ -4704,6 +5100,7 @@
                 { id: 'rooms', ar: '🛏️ الغرف والتخصيص الفعلي', en: '🛏️ Rooms & Physical Assignment' },
                 { id: 'pricing', ar: '💷 الأسعار والسياسات والضرائب', en: '💷 Pricing, Taxes & Policies' },
                 { id: 'bookings', ar: `📋 الحجوزات و Check-in/out (${myBks.length})`, en: `📋 Bookings & Check-in/out (${myBks.length})` },
+                { id: 'calendar', ar: '🗓️ تقويم الإشغال والصيانة', en: '🗓️ Availability Calendar' },
                 { id: 'reviews', ar: `⭐ التقييمات (عرض فقط)`, en: `⭐ Reviews (Read-Only)` },
                 { id: 'complaints', ar: `💬 شكاوى النزلاء (${myCmps.length})`, en: `💬 Guest Complaints (${myCmps.length})` },
                 { id: 'reports', ar: '📑 التقارير والتصدير', en: '📑 Reports & Export' }
@@ -4724,6 +5121,7 @@
                   </select>
                 </div>
                 <div class="grid-3" style="margin-bottom:20px;">
+                  <div class="card" style="padding:18px;"><div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'إجمالي الحجوزات' : 'Total Bookings'}</div><div class="num" style="font-size:28px;font-weight:900;color:var(--navy);">${managerAnalytics.totalBookings}</div></div>
                   <div class="card" style="padding:18px;">
                     <div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'إجمالي الإيرادات (ج.م)' : 'Total Revenue (EGP)'}</div>
                     <div class="num" style="font-size:24px;font-weight:900;color:var(--success);">${fmtMoney(managerAnalytics.revenue)}</div>
@@ -4738,10 +5136,17 @@
                   </div>
                   <div class="card" style="padding:18px;"><div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'الحجوزات المعلقة' : 'Pending Bookings'}</div><div class="num" style="font-size:28px;font-weight:900;color:var(--warning);">${managerAnalytics.pending}</div></div>
                   <div class="card" style="padding:18px;"><div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'متوسط التقييم' : 'Average Rating'}</div><div class="num" style="font-size:28px;font-weight:900;color:var(--gold);">${managerAverageRating.toFixed(1)} / 5</div></div>
+                  <div class="card" style="padding:18px;"><div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'الوصول اليوم' : "Today's Arrivals"}</div><div class="num" style="font-size:28px;font-weight:900;color:var(--navy);">${managerAnalytics.arrivalsToday}</div></div>
+                  <div class="card" style="padding:18px;"><div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'المغادرة اليوم' : "Today's Departures"}</div><div class="num" style="font-size:28px;font-weight:900;color:var(--navy);">${managerAnalytics.departuresToday}</div></div>
+                  <div class="card" style="padding:18px;"><div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'الغرف المشغولة / المتاحة الليلة' : 'Occupied / Available Tonight'}</div><div class="num" style="font-size:24px;font-weight:900;color:var(--navy);">${managerAnalytics.occupiedRooms} / ${managerAnalytics.availableRooms}</div></div>
+                  <div class="card" style="padding:18px;"><div style="font-size:12.5px;color:var(--ink-muted);">${isAr ? 'الحجوزات الملغاة' : 'Cancelled Bookings'}</div><div class="num" style="font-size:28px;font-weight:900;color:var(--danger);">${managerAnalytics.cancelled}</div></div>
                 </div>
                 <div class="grid-2">
                   <div class="card" style="padding:20px;"><h3 style="font-size:16px;font-weight:800;color:var(--navy);margin-bottom:10px;">${isAr ? 'توزيع المدفوعات' : 'Payment Split'}</h3>
                     ${managerAnalytics.paymentMethods.length ? managerAnalytics.paymentMethods.map(([method, values]) => `<div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--border);"><span>${escapeHtml(method)} (${values.count})</span><strong class="num">${fmtMoney(values.revenue)}</strong></div>`).join('') : `<p style="color:var(--ink-muted);">${isAr ? 'لا توجد بيانات دفع.' : 'No payment data.'}</p>`}
+                  </div>
+                  <div class="card" style="padding:20px;margin-top:16px;"><h3 style="font-size:16px;font-weight:800;color:var(--navy);margin-bottom:10px;">${isAr ? 'الوصول القادم' : 'Upcoming Arrivals'}</h3>
+                    ${managerAnalytics.upcomingArrivals.length ? managerAnalytics.upcomingArrivals.map(booking => `<div style="display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);"><span>${escapeHtml(booking.reference)} · ${escapeHtml(booking.customerName)} · ${escapeHtml(booking.checkIn)}</span><strong>${escapeHtml(booking.roomTypeNameEn || '')} × ${booking.roomQuantity}</strong></div>`).join('') : `<p style="color:var(--ink-muted);">${isAr ? 'لا توجد وصولات قادمة مؤكدة.' : 'No upcoming confirmed arrivals.'}</p>`}
                   </div>
                   <div class="card" style="padding:20px;"><h3 style="font-size:16px;font-weight:800;color:var(--navy);margin-bottom:10px;">${isAr ? 'أحدث الحجوزات' : 'Recent Bookings'}</h3>
                     ${managerAnalytics.recentBookings.length ? managerAnalytics.recentBookings.map(booking => `<div style="display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);"><span>${escapeHtml(booking.reference)} · ${escapeHtml(booking.customerName)}</span><strong class="num">${fmtMoney(booking.finalTotal)}</strong></div>`).join('') : `<p style="color:var(--ink-muted);">${isAr ? 'لا توجد حجوزات.' : 'No bookings.'}</p>`}
@@ -4785,6 +5190,8 @@
                       <div class="field-group"><label>${isAr ? 'رسوم النزيل الإضافي (ج.م)' : 'Extra guest fee (EGP)'}</label><input id="room-extra-fee" type="number" min="0" value="${state.roomEditDraft?.extraGuestFee || 0}" /></div>
                       <div class="field-group"><label>${isAr ? 'السعر الأساسي لليلة (ج.م)' : 'Base nightly price (EGP)'}</label><input id="room-base-price" type="number" min="1" value="${state.roomEditDraft?.basePrice || ''}" /></div>
                       <div class="field-group"><label>${isAr ? 'إجمالي المخزون' : 'Total inventory'}</label><input id="room-inventory" type="number" min="0" value="${state.roomEditDraft?.totalInventory ?? 1}" /></div>
+                      <div class="field-group"><label>${isAr ? 'المرافق (افصل بينها بفواصل)' : 'Amenities (comma separated)'}</label><input id="room-amenities" value="${escapeHtml((state.roomEditDraft?.amenities || []).join(', '))}" /></div>
+                      <label style="display:flex;align-items:center;gap:8px;font-weight:700;"><input id="room-active" type="checkbox" style="width:auto;" ${state.roomEditDraft?.isActive !== false ? 'checked' : ''} />${isAr ? 'نوع الغرفة نشط وقابل للحجز' : 'Room type is active and bookable'}</label>
                     </div>
                     <div style="margin-top:12px;">
                       <label style="display:block;font-weight:700;margin-bottom:6px;">${isAr ? 'صور الغرفة أو الجناح (روابط أو ملفات محلية)' : 'Room or suite photos (URLs or local files)'}</label>
@@ -4806,20 +5213,31 @@
                     <div style="background:var(--beige);padding:14px;border-radius:10px;margin-bottom:12px;">
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                         <strong>${escapeHtml(isAr ? rt.nameAr : rt.nameEn)} <span class="badge badge-neutral">${rt.category === 'Suite' ? (isAr ? 'جناح' : 'Suite') : (isAr ? 'غرفة' : 'Room')}</span></strong>
-                        <div style="display:flex;align-items:center;gap:6px;"><span class="badge badge-info num">${isAr ? `المخزون: ${rt.totalInventory}` : `Inventory: ${rt.totalInventory}`}</span><button class="btn btn-outline btn-sm" onclick="beginRoomEdit(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)})">${isAr ? 'تعديل' : 'Edit'}</button><button class="btn btn-danger btn-sm" onclick="deleteRoomType(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)})">${isAr ? 'حذف' : 'Delete'}</button></div>
+                        <div style="display:flex;align-items:center;gap:6px;"><span class="badge badge-info num">${isAr ? `المخزون: ${rt.inventoryCapacity ?? rt.totalInventory}` : `Inventory: ${rt.inventoryCapacity ?? rt.totalInventory}`}</span>${statusBadge(rt.isActive === false ? 'Inactive' : 'Available')}<button class="btn btn-outline btn-sm" onclick="beginRoomEdit(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)})">${isAr ? 'تعديل' : 'Edit'}</button><button class="btn btn-danger btn-sm" onclick="deleteRoomType(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)})">${isAr ? 'حذف' : 'Delete'}</button></div>
                       </div>
                       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                         ${(rt.photos || (rt.photo ? [rt.photo] : [])).map((photo, index) => `<img src="${safeImageURL(photo)}" alt="${escapeHtml(rt.nameEn)}" onclick="openPhotoGallery(${safeInlineArgument(activeH.id)},'room',${safeInlineArgument(rt.id)},${index})" style="width:84px;height:62px;object-fit:cover;border-radius:8px;cursor:pointer;" />`).join('')}
                       </div>
+                      ${rt.amenities?.length ? `<div style="font-size:12px;color:var(--ink-muted);margin-bottom:8px;">${escapeHtml(rt.amenities.join(' · '))}</div>` : ''}
                       <div style="display:flex;flex-wrap:wrap;gap:8px;">
                         ${rt.physicalRooms.map((pr, idx) => `
                           <div style="background:white;border:1px solid var(--border);padding:6px 10px;border-radius:8px;display:flex;align-items:center;gap:8px;font-size:12.5px;">
                             <strong class="num">${isAr ? 'غرفة' : 'Room'} ${pr.roomNo}</strong>
-                            ${statusBadge(pr.status)}
-                            <button style="color:var(--navy);font-weight:700;font-size:11px;" onclick="togglePhysicalRoomStatus(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)},${idx})">↻</button>
+                            <select aria-label="${isAr ? 'حالة الغرفة' : 'Room status'}" style="width:auto;padding:4px;" onchange="togglePhysicalRoomStatus(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)},${idx},this.value)">${['Available','Occupied','Maintenance','Out of Service'].map(status => `<option value="${status}" ${pr.status === status ? 'selected' : ''}>${escapeHtml(I18N[state.lang].statusMap[status] || status)}</option>`).join('')}</select>
                           </div>
                         `).join('')}
                       </div>
+                      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+                        <input id="new-physical-room-${escapeHtml(rt.id)}" placeholder="${isAr ? 'رقم غرفة، مثال 101' : 'Room number, e.g. 101'}" style="max-width:210px;" />
+                        <button class="btn btn-outline btn-sm" onclick="addPhysicalRoom(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)})">${isAr ? 'إضافة غرفة فعلية' : 'Add physical room'}</button>
+                      </div>
+                      <div class="grid-3" style="margin-top:10px;">
+                        <div class="field-group"><label>${isAr ? 'غرفة الصيانة (اختياري)' : 'Maintenance room (optional)'}</label><select id="maintenance-room-${escapeHtml(rt.id)}"><option value="">${isAr ? 'كل غرف هذا النوع' : 'All rooms of this type'}</option>${rt.physicalRooms.map(room => `<option value="${escapeHtml(room.roomNo)}">${escapeHtml(room.roomNo)}</option>`).join('')}</select></div>
+                        <div class="field-group"><label>${isAr ? 'بداية الصيانة' : 'Maintenance start'}</label><input id="maintenance-start-${escapeHtml(rt.id)}" type="date" min="${getTodayISO()}" /></div>
+                        <div class="field-group"><label>${isAr ? 'نهاية الصيانة' : 'Maintenance end'}</label><input id="maintenance-end-${escapeHtml(rt.id)}" type="date" min="${getTodayISO()}" /></div>
+                      </div>
+                      <button class="btn btn-outline btn-sm" style="margin-top:8px;" onclick="addManagerMaintenancePeriod(${safeInlineArgument(activeH.id)},${safeInlineArgument(rt.id)})">${isAr ? 'تسجيل فترة صيانة' : 'Add maintenance period'}</button>
+                      ${(activeH.maintenancePeriods || []).filter(period => period.roomTypeId === rt.id).map(period => `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-top:5px;"><span>${escapeHtml(period.roomNo || (isAr ? 'كل الغرف' : 'All rooms'))} · ${escapeHtml(period.startDate)} – ${escapeHtml(period.endDate)}</span><button class="btn btn-danger btn-sm" onclick="removeManagerMaintenancePeriod(${safeInlineArgument(activeH.id)},${safeInlineArgument(period.id)})">${isAr ? 'حذف' : 'Remove'}</button></div>`).join('')}
                     </div>
                   `).join('')}
                 </div>
@@ -4852,36 +5270,53 @@
                     </div>
                   `).join('')}
                   <button class="btn btn-primary" style="margin-top:12px;" onclick="saveHotelPricing(${safeInlineArgument(activeH.id)})">${isAr ? 'حفظ الأسعار والضرائب' : 'Save Pricing & Taxes'}</button>
+                  <hr style="border:0;border-top:1px solid var(--border);margin:18px 0;" />
+                  <h3 style="font-size:15px;font-weight:800;color:var(--navy);margin-bottom:10px;">${isAr ? 'أسعار موسمية حسب التاريخ' : 'Date-based Seasonal Rates'}</h3>
+                  <div class="grid-2">
+                    <div class="field-group"><label>${isAr ? 'نوع الغرفة' : 'Room type'}</label><select id="pricing-room-type">${activeH.roomTypes.map(room => `<option value="${escapeHtml(room.id)}">${escapeHtml(isAr ? room.nameAr : room.nameEn)}</option>`).join('')}</select></div>
+                    <div class="field-group"><label>${isAr ? 'السعر لليلة (ج.م)' : 'Nightly price (EGP)'}</label><input id="pricing-nightly-price" type="number" min="1" /></div>
+                    <div class="field-group"><label>${isAr ? 'من تاريخ' : 'Start date'}</label><input id="pricing-start-date" type="date" min="${getTodayISO()}" /></div>
+                    <div class="field-group"><label>${isAr ? 'حتى تاريخ' : 'End date'}</label><input id="pricing-end-date" type="date" min="${getTodayISO()}" /></div>
+                  </div>
+                  <button class="btn btn-outline btn-sm" style="margin-top:8px;" onclick="addManagerPricingRule(${safeInlineArgument(activeH.id)})">${isAr ? 'إضافة سعر موسمي' : 'Add seasonal price'}</button>
+                  ${(activeH.pricingRules || []).map(rule => {
+                    const room = activeH.roomTypes.find(item => item.id === rule.roomTypeId);
+                    return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid var(--border);padding:8px 0;"><span>${escapeHtml(isAr ? room?.nameAr || '' : room?.nameEn || '')} · <span class="num">${escapeHtml(rule.startDate)} – ${escapeHTML(rule.endDate)}</span></span><strong class="num">${fmtMoney(rule.nightlyPrice)} ${t('egp')}</strong><button class="btn btn-danger btn-sm" onclick="deleteManagerPricingRule(${safeInlineArgument(activeH.id)},${safeInlineArgument(rule.id)})">${isAr ? 'حذف' : 'Remove'}</button></div>`;
+                  }).join('')}
                 </div>
               ` : ''}
 
               ${state.managerTab === 'bookings' ? `
                 <div class="card" style="padding:20px;">
-                  <h2 style="font-size:18px;font-weight:800;color:var(--navy);margin-bottom:14px;">${isAr ? 'إدارة الحجوزات وتخصيص الغرف الفعلية' : 'Bookings & Physical Room Assignment'}</h2>
-                  ${myBks.map(b => `
+                  <h2 style="font-size:18px;font-weight:800;color:var(--navy);margin-bottom:14px;">${isAr ? 'مركز إدارة الحجوزات' : 'Booking Management Center'}</h2>
+                  <div class="grid-3" style="margin-bottom:16px;">
+                    <div class="field-group"><label>${isAr ? 'بحث بالمرجع أو اسم/بريد العميل' : 'Search reference, guest, or email'}</label><input value="${escapeHtml(bookingFilters.search)}" onchange="updateManagerBookingFilter('search',this.value)" /></div>
+                    <div class="field-group"><label>${isAr ? 'حالة الحجز' : 'Booking status'}</label><select onchange="updateManagerBookingFilter('status',this.value)"><option value="All" ${bookingFilters.status === 'All' ? 'selected' : ''}>${isAr ? 'كل الحالات' : 'All statuses'}</option>${['Confirmed','Pending','Completed','Cancelled','No Show'].map(status => `<option value="${status}" ${bookingFilters.status === status ? 'selected' : ''}>${escapeHtml(I18N[state.lang].statusMap[status] || status)}</option>`).join('')}</select></div>
+                    <div class="field-group"><label>${isAr ? 'حالة الدفع' : 'Payment status'}</label><select onchange="updateManagerBookingFilter('payment',this.value)"><option value="All" ${bookingFilters.payment === 'All' ? 'selected' : ''}>${isAr ? 'كل الحالات' : 'All payments'}</option>${['Pending','Paid','Failed','Refunded','Partially Refunded'].map(status => `<option value="${status}" ${bookingFilters.payment === status ? 'selected' : ''}>${escapeHtml(I18N[state.lang].statusMap[status] || status)}</option>`).join('')}</select></div>
+                    <div class="field-group"><label>${isAr ? 'الوصول من' : 'Check-in from'}</label><input type="date" value="${escapeHtml(bookingFilters.checkInFrom)}" onchange="updateManagerBookingFilter('checkInFrom',this.value)" /></div>
+                    <div class="field-group"><label>${isAr ? 'المغادرة حتى' : 'Check-out through'}</label><input type="date" value="${escapeHtml(bookingFilters.checkOutTo)}" onchange="updateManagerBookingFilter('checkOutTo',this.value)" /></div>
+                    <div class="field-group"><label>${isAr ? 'نوع الغرفة' : 'Room type'}</label><select onchange="updateManagerBookingFilter('roomType',this.value)"><option value="All" ${bookingFilters.roomType === 'All' ? 'selected' : ''}>${isAr ? 'كل الأنواع' : 'All room types'}</option>${[...new Map(myBks.map(booking => [booking.roomTypeId, booking.roomTypeNameEn])).entries()].map(([id, name]) => `<option value="${escapeHtml(id)}" ${bookingFilters.roomType === id ? 'selected' : ''}>${escapeHtml(name)}</option>`).join('')}</select></div>
+                    <div class="field-group"><label>${isAr ? 'ترتيب حسب' : 'Sort by'}</label><select onchange="updateManagerBookingFilter('sort',this.value)"><option value="date" ${bookingFilters.sort === 'date' ? 'selected' : ''}>${isAr ? 'تاريخ الوصول' : 'Check-in date'}</option><option value="amount" ${bookingFilters.sort === 'amount' ? 'selected' : ''}>${isAr ? 'المبلغ' : 'Amount'}</option><option value="status" ${bookingFilters.sort === 'status' ? 'selected' : ''}>${isAr ? 'الحالة' : 'Status'}</option></select></div>
+                  </div>
+                  ${managerFilteredBookings.length ? managerFilteredBookings.map(b => `
                     <div style="border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;background:var(--beige);">
                       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-                        <div><strong class="num">${escapeHTML(b.reference)}</strong> • <strong>${escapeHTML(b.customerName)}</strong> (${escapeHTML(isAr ? b.hotelNameAr : b.hotelNameEn)})</div>
+                        <div><strong class="num">${escapeHTML(b.reference)}</strong> • <strong>${escapeHTML(b.customerName)}</strong> (${escapeHTML(b.customerEmail || '')}) · ${escapeHTML(isAr ? b.hotelNameAr : b.hotelNameEn)}</div>
                         <div>${statusBadge(b.bookingStatus)} ${statusBadge(b.paymentStatus)}</div>
                       </div>
                       <div style="font-size:13px;margin-bottom:10px;">
-                        ${b.roomQuantity} × ${escapeHtml(isAr ? b.roomTypeNameAr : b.roomTypeNameEn)} | <span class="num">${b.checkIn} → ${b.checkOut}</span> | <strong class="num">${fmtMoney(b.finalTotal)} ${t('egp')}</strong>
-                        ${b.assignedRoomNos?.length ? `| 🔑 <strong>Room: ${b.assignedRoomNos.join(', ')}</strong>` : ''}
+                        ${b.roomQuantity} × ${escapeHtml(isAr ? b.roomTypeNameAr : b.roomTypeNameEn)} · ${b.adults || 0} ${t('adults')}, ${b.children || 0} ${t('children')} · <span class="num">${escapeHtml(b.checkIn)} → ${escapeHTML(b.checkOut)} (${calcNights(b.checkIn, b.checkOut)} ${isAr ? 'ليالٍ' : 'nights'})</span> · <strong class="num">${fmtMoney(b.finalTotal)} ${t('egp')}</strong>
+                        · ${escapeHtml(b.paymentMethod || '')} · ${escapeHtml(b.createdAt || '')}
+                        ${b.assignedRoomNos?.length ? `· 🔑 <strong>${isAr ? 'الغرف:' : 'Rooms:'} ${b.assignedRoomNos.map(escapeHTML).join(', ')}</strong>` : ''}
                       </div>
-                      ${b.bookingStatus === 'Confirmed' ? `
-                        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                          <input type="text" id="assign-no-${b.id}" placeholder="${isAr ? 'رقم الغرفة (مثال: 102)' : 'Room # (e.g. 102)'}" style="width:150px;padding:6px 10px;" />
-                          <button class="btn btn-primary btn-sm" onclick="assignPhysicalRoom(${safeInlineArgument(b.id)})">${isAr ? 'تخصيص غرفة' : 'Assign Room'}</button>
-                          <button class="btn btn-success btn-sm" onclick="managerBookingAction(${safeInlineArgument(b.id)}, 'checkin')">Check-in</button>
-                          <button class="btn btn-outline btn-sm" onclick="managerBookingAction(${safeInlineArgument(b.id)}, 'checkout')">Check-out</button>
-                          <button class="btn btn-outline btn-sm" onclick="managerBookingAction(${safeInlineArgument(b.id)}, 'noshow')">No Show</button>
-                          <button class="btn btn-danger btn-sm" onclick="managerBookingAction(${safeInlineArgument(b.id)}, 'cancel')">${isAr ? 'إلغاء (استرداد 100%)' : 'Cancel (100% Refund)'}</button>
-                        </div>
-                      ` : ''}
+                      <button class="btn btn-outline btn-sm" onclick="state.managerSelectedBookingId=state.managerSelectedBookingId===${safeInlineArgument(b.id)}?'':${safeInlineArgument(b.id)};render();">${state.managerSelectedBookingId === b.id ? (isAr ? 'إخفاء التفاصيل' : 'Hide details') : (isAr ? 'التفاصيل والإجراءات' : 'Details & actions')}</button>
+                      ${state.managerSelectedBookingId === b.id ? renderManagerBookingDetails(b, isAr) : ''}
                     </div>
-                  `).join('')}
+                  `).join('') : `<p style="color:var(--ink-muted);">${isAr ? 'لا توجد حجوزات تطابق عوامل التصفية.' : 'No bookings match these filters.'}</p>`}
                 </div>
               ` : ''}
+
+              ${state.managerTab === 'calendar' ? renderManagerAvailabilityCalendar(activeH, isAr) : ''}
 
               ${state.managerTab === 'reviews' ? `
                 <div class="card" style="padding:20px;">
@@ -4946,12 +5381,452 @@
       `;
     }
 
-    function togglePhysicalRoomStatus(hId, rtId, idx) {
-      const h = DB.hotels.find(x => x.id === hId);
-      const rt = h.roomTypes.find(x => x.id === rtId);
-      rt.physicalRooms[idx].status = rt.physicalRooms[idx].status === 'Available' ? 'Maintenance' : 'Available';
-      saveDB();
+    function updateManagerBookingFilter(field, value) {
+      const allowedFields = ['search', 'status', 'payment', 'checkInFrom', 'checkOutTo', 'roomType', 'sort'];
+      if (!allowedFields.includes(field)) return;
+      state.managerBookingFilters = { ...state.managerBookingFilters, [field]: String(value || '') };
       render();
+    }
+
+    function renderManagerBookingDetails(booking, isAr) {
+      const hotel = DB.hotels.find(item => item.id === booking.hotelId);
+      if (!hotel || !canManageHotel(hotel.id)) return '';
+      const editable = ['Confirmed', 'Pending'].includes(booking.bookingStatus) && booking.guestStatus !== 'Checked In';
+      const arrivalISO = stayDateToISO(parseStayDate(booking.checkIn));
+      const departureISO = stayDateToISO(parseStayDate(booking.checkOut));
+      const events = [...(booking.history || []), ...(booking.activity || [])]
+        .sort((left, right) => String(right.timestamp || '').localeCompare(String(left.timestamp || '')));
+      return `
+        <div class="card" style="padding:16px;margin-top:12px;background:white;">
+          <div class="grid-2">
+            <section><h3 style="font-weight:800;color:var(--navy);margin-bottom:8px;">${isAr ? 'بيانات النزيل والحجز' : 'Guest & Reservation'}</h3>
+              <p><strong>${isAr ? 'البريد:' : 'Email:'}</strong> ${escapeHtml(booking.customerEmail || '')}</p>
+              <p><strong>${isAr ? 'الضيوف:' : 'Guests:'}</strong> ${escapeHtml(JSON.stringify((booking.guests || []).map(guest => guest.name)))}</p>
+              <p><strong>${isAr ? 'الغرف / الليالي:' : 'Rooms / nights:'}</strong> ${booking.roomQuantity} / ${calcNights(booking.checkIn, booking.checkOut)}</p>
+              <p><strong>${isAr ? 'طريقة الدفع:' : 'Payment method:'}</strong> ${escapeHtml(booking.paymentMethod || '')}</p>
+              <p><strong>${isAr ? 'تاريخ الإنشاء:' : 'Created:'}</strong> ${escapeHtml(booking.createdAt || '')}</p>
+            </section>
+            <section><h3 style="font-weight:800;color:var(--navy);margin-bottom:8px;">${isAr ? 'تفاصيل السعر' : 'Price Breakdown'}</h3>
+              <p>${isAr ? 'متوسط السعر لليلة' : 'Average price per night'}: <span class="num">${fmtMoney(booking.pricePerNight || 0)} ${t('egp')}</span></p>
+              ${(booking.nightlyRateBreakdown || []).map(rate => `<p>${escapeHtml(rate.date)}: <span class="num">${fmtMoney(rate.rate)} ${t('egp')}</span></p>`).join('')}
+              <p>${isAr ? 'الإقامة' : 'Room stay'}: <span class="num">${fmtMoney(booking.baseRateTotal || 0)} ${t('egp')}</span></p>
+              <p>${isAr ? 'رسوم الضيوف الإضافيين' : 'Extra guest fees'}: <span class="num">${fmtMoney(booking.extraGuestTotal || 0)} ${t('egp')}</span></p>
+              <p>${isAr ? 'الضرائب' : 'Tax'}: <span class="num">${fmtMoney(booking.taxAmount || 0)} ${t('egp')}</span></p>
+              <p>${isAr ? 'رسوم الخدمة' : 'Service fee'}: <span class="num">${fmtMoney(booking.serviceFeeAmount || 0)} ${t('egp')}</span></p>
+              <strong>${isAr ? 'الإجمالي' : 'Total'}: <span class="num">${fmtMoney(booking.finalTotal)} ${t('egp')}</span></strong>
+            </section>
+          </div>
+          ${editable ? `
+            <div class="grid-2" style="margin-top:12px;">
+              <div class="field-group"><label>${isAr ? 'تاريخ الدخول' : 'Check-in'}</label><input id="mgr-check-in-${escapeHtml(booking.id)}" type="date" min="${getTodayISO()}" value="${arrivalISO}" /></div>
+              <div class="field-group"><label>${isAr ? 'تاريخ الخروج' : 'Check-out'}</label><input id="mgr-check-out-${escapeHtml(booking.id)}" type="date" min="${addStayDays(arrivalISO, 1)}" value="${departureISO}" /></div>
+              <div class="field-group"><label>${isAr ? 'نوع الغرفة' : 'Room type'}</label><select id="mgr-room-type-${escapeHtml(booking.id)}">${hotel.roomTypes.filter(room => room.isActive !== false || room.id === booking.roomTypeId).map(room => `<option value="${escapeHtml(room.id)}" ${room.id === booking.roomTypeId ? 'selected' : ''}>${escapeHtml(isAr ? room.nameAr : room.nameEn)}</option>`).join('')}</select></div>
+              <div class="field-group"><label>${isAr ? 'عدد الغرف' : 'Room quantity'}</label><input id="mgr-room-qty-${escapeHtml(booking.id)}" type="number" min="1" max="5" value="${booking.roomQuantity}" /></div>
+            </div>
+            <button class="btn btn-primary btn-sm" style="margin-top:8px;" onclick="applyManagerBookingChanges(${safeInlineArgument(booking.id)})">${isAr ? 'حفظ التعديلات والتحقق من التوفر' : 'Save changes & validate availability'}</button>
+          ` : ''}
+          <div class="grid-2" style="margin-top:12px;">
+            <div class="field-group"><label>${isAr ? 'أرقام الغرف الفعلية (مفصولة بفواصل)' : 'Physical room numbers (comma separated)'}</label><input id="mgr-assigned-rooms-${escapeHtml(booking.id)}" value="${escapeHtml((booking.assignedRoomNos || []).join(', '))}" placeholder="101, 102" /></div>
+            <div class="field-group"><label>${isAr ? 'طلبات النزيل الخاصة' : 'Special customer requests'}</label><textarea id="mgr-requests-${escapeHtml(booking.id)}" rows="2">${escapeHtml(booking.specialRequests || '')}</textarea></div>
+          </div>
+          <div class="field-group" style="margin-top:8px;"><label>${isAr ? 'ملاحظات داخلية' : 'Internal notes'}</label><textarea id="mgr-notes-${escapeHtml(booking.id)}" rows="2">${escapeHtml(booking.internalNotes || '')}</textarea></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+            <button class="btn btn-outline btn-sm" onclick="assignPhysicalRoom(${safeInlineArgument(booking.id)})">${isAr ? 'حفظ تخصيص الغرف' : 'Save room assignment'}</button>
+            <button class="btn btn-outline btn-sm" onclick="saveManagerBookingNotes(${safeInlineArgument(booking.id)})">${isAr ? 'حفظ الملاحظات والطلبات' : 'Save notes & requests'}</button>
+            ${booking.bookingStatus === 'Pending' ? `<button class="btn btn-primary btn-sm" onclick="managerBookingAction(${safeInlineArgument(booking.id)},'confirm')">${isAr ? 'تأكيد الحجز' : 'Confirm booking'}</button>` : ''}
+            ${booking.bookingStatus === 'Confirmed' ? `
+              <button class="btn btn-success btn-sm" onclick="managerBookingAction(${safeInlineArgument(booking.id)},'checkin')">Check-in</button>
+              ${booking.guestStatus === 'Checked In' ? `<button class="btn btn-outline btn-sm" onclick="managerBookingAction(${safeInlineArgument(booking.id)},'checkout')">Check-out</button>` : ''}
+              <button class="btn btn-outline btn-sm" onclick="managerBookingAction(${safeInlineArgument(booking.id)},'noshow')">${isAr ? 'لم يحضر' : 'No Show'}</button>
+              <button class="btn btn-danger btn-sm" onclick="managerBookingAction(${safeInlineArgument(booking.id)},'cancel')">${isAr ? 'إلغاء الحجز' : 'Cancel booking'}</button>
+            ` : ''}
+          </div>
+          <h3 style="font-weight:800;color:var(--navy);margin:14px 0 6px;">${isAr ? 'سجل النشاط' : 'Booking Activity'}</h3>
+          ${events.length ? events.map(event => `<div style="border-top:1px solid var(--border);padding:6px 0;font-size:12px;"><strong>${escapeHtml(event.action || 'Booking change')}</strong> · ${escapeHtml(event.actor || '')} · ${escapeHtml(event.timestamp || '')}${event.previous ? `<div style="color:var(--ink-muted);overflow-wrap:anywhere;">${isAr ? 'القيم السابقة:' : 'Previous values:'} ${escapeHtml(JSON.stringify(event.previous))}</div>` : ''}</div>`).join('') : `<p style="font-size:12px;color:var(--ink-muted);">${isAr ? 'لا يوجد سجل بعد.' : 'No activity recorded yet.'}</p>`}
+        </div>`;
+    }
+
+    function renderManagerAvailabilityCalendar(hotel, isAr) {
+      if (!hotel || !canManageHotel(hotel.id)) return '';
+      const anchor = parseStayDate(state.managerCalendarDate || getTodayISO()) || parseStayDate(getTodayISO());
+      const mode = ['day', 'week', 'month'].includes(state.managerCalendarMode) ? state.managerCalendarMode : 'month';
+      let firstDate;
+      let dateCount;
+      if (mode === 'month') {
+        firstDate = new Date(Date.UTC(anchor.getUTCFullYear(), anchor.getUTCMonth(), 1));
+        firstDate.setUTCDate(firstDate.getUTCDate() - firstDate.getUTCDay());
+        dateCount = 42;
+      } else if (mode === 'week') {
+        firstDate = new Date(anchor);
+        firstDate.setUTCDate(firstDate.getUTCDate() - ((firstDate.getUTCDay() + 6) % 7));
+        dateCount = 7;
+      } else {
+        firstDate = new Date(anchor);
+        dateCount = 1;
+      }
+      const capacity = hotel.roomTypes.reduce((total, room) => total + Math.max(0, Number(room.inventoryCapacity ?? room.totalInventory) || 0), 0);
+      const activeBookings = DB.bookings.filter(booking => booking.hotelId === hotel.id && isActiveReservation(booking));
+      const days = Array.from({ length: dateCount }, (_, index) => {
+        const date = new Date(firstDate);
+        date.setUTCDate(date.getUTCDate() + index);
+        const iso = stayDateToISO(date);
+        const nextDay = addStayDays(iso, 1);
+        const dayBookings = activeBookings.filter(booking => dateRangesOverlap(iso, nextDay, booking.checkIn, booking.checkOut));
+        const arrivals = activeBookings.filter(booking => stayDateToISO(parseStayDate(booking.checkIn)) === iso);
+        const departures = activeBookings.filter(booking => stayDateToISO(parseStayDate(booking.checkOut)) === iso);
+        const unavailable = hotel.roomTypes.reduce((total, room) => total + getAvailableRoomCount(hotel, room, iso, nextDay), 0);
+        const maintenance = (hotel.maintenancePeriods || []).filter(period => dateRangesOverlap(iso, nextDay, period.startDate, addStayDays(period.endDate, 1))).length;
+        const reservedRooms = dayBookings.reduce((total, booking) => total + Math.max(0, Number(booking.roomQuantity) || 0), 0);
+        const checkedInRooms = dayBookings.filter(booking => booking.guestStatus === 'Checked In')
+          .reduce((total, booking) => total + Math.max(0, Number(booking.roomQuantity) || 0), 0);
+        const pending = dayBookings.filter(booking => booking.bookingStatus === 'Pending').length;
+        return { iso, date, dayBookings, arrivals, departures, available: unavailable, maintenance, reservedRooms, checkedInRooms, pending };
+      });
+      const title = mode === 'month'
+        ? new Intl.DateTimeFormat(isAr ? 'ar-EG' : 'en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(anchor)
+        : `${formatLongStayDate(days[0].iso, isAr)}${days.length > 1 ? ` – ${formatLongStayDate(days[days.length - 1].iso, isAr)}` : ''}`;
+      return `
+        <div class="card" style="padding:20px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+            <h2 style="font-size:18px;font-weight:800;color:var(--navy);">${isAr ? 'تقويم التوفر والحجوزات والصيانة' : 'Availability, Reservations & Maintenance Calendar'}</h2>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button class="btn btn-outline btn-sm" onclick="shiftManagerCalendar(-1)">‹</button>
+              <strong>${escapeHtml(title)}</strong>
+              <button class="btn btn-outline btn-sm" onclick="shiftManagerCalendar(1)">›</button>
+              <input aria-label="${isAr ? 'التاريخ' : 'Calendar date'}" type="${mode === 'month' ? 'month' : 'date'}" value="${mode === 'month' ? stayDateToISO(anchor).slice(0, 7) : state.managerCalendarDate || getTodayISO()}" onchange="updateManagerCalendarDate(this.value,'${mode}')" />
+              <select style="width:auto;" onchange="state.managerCalendarMode=this.value;render();"><option value="month" ${mode === 'month' ? 'selected' : ''}>${isAr ? 'شهر' : 'Month'}</option><option value="week" ${mode === 'week' ? 'selected' : ''}>${isAr ? 'أسبوع' : 'Week'}</option><option value="day" ${mode === 'day' ? 'selected' : ''}>${isAr ? 'يوم' : 'Day'}</option></select>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(7,minmax(110px,1fr));gap:8px;overflow-x:auto;">
+            ${days.map(day => {
+              const isOutsideMonth = mode === 'month' && day.date.getUTCMonth() !== anchor.getUTCMonth();
+              return `<div style="min-height:${mode === 'month' ? '118px' : '190px'};padding:10px;border:1px solid var(--border);border-radius:8px;background:${isOutsideMonth ? 'var(--beige)' : 'white'};opacity:${isOutsideMonth ? '.68' : '1'};">
+                <strong class="num">${day.date.getUTCDate()} ${new Intl.DateTimeFormat(isAr ? 'ar-EG' : 'en-GB', { weekday: 'short', timeZone: 'UTC' }).format(day.date)}</strong>
+                <div style="font-size:11px;margin-top:6px;">${isAr ? 'متاح' : 'Available'}: ${day.available}/${capacity}</div>
+                <div style="font-size:11px;">${isAr ? 'مشغول / محجوز' : 'Occupied / reserved'}: ${day.checkedInRooms} / ${day.reservedRooms}</div>
+                <div style="font-size:11px;">${isAr ? 'الوصول' : 'Arrivals'}: ${day.arrivals.length} · ${isAr ? 'المغادرة' : 'Departures'}: ${day.departures.length}</div>
+                ${day.pending ? `<div class="badge badge-warning" style="margin-top:4px;">${isAr ? 'معلق' : 'Pending'}: ${day.pending}</div>` : ''}
+                ${day.maintenance ? `<div class="badge badge-warning" style="margin-top:4px;">${isAr ? 'صيانة' : 'Maintenance'}: ${day.maintenance}</div>` : ''}
+                ${day.dayBookings.slice(0, 2).map(booking => `<div style="font-size:10px;margin-top:4px;color:var(--navy);">${escapeHtml(booking.reference)} ${booking.bookingStatus === 'Pending' ? '⏳' : ''}</div>`).join('')}
+              </div>`;
+            }).join('')}
+          </div>
+          <div style="font-size:12px;color:var(--ink-muted);margin-top:10px;">${isAr ? 'المخزون المتاح يستثني الحجوزات النشطة والغرف وفترات الصيانة المسجلة.' : 'Availability excludes active reservations, unavailable physical rooms, and recorded maintenance periods.'}</div>
+        </div>`;
+    }
+
+    function updateManagerCalendarDate(value, mode) {
+      const date = mode === 'month' ? `${value}-01` : value;
+      if (!parseStayDate(date)) return;
+      state.managerCalendarDate = date;
+      render();
+    }
+
+    function shiftManagerCalendar(direction) {
+      const date = parseStayDate(state.managerCalendarDate || getTodayISO()) || parseStayDate(getTodayISO());
+      const mode = state.managerCalendarMode;
+      if (mode === 'month') date.setUTCMonth(date.getUTCMonth() + direction);
+      else date.setUTCDate(date.getUTCDate() + direction * (mode === 'week' ? 7 : 1));
+      state.managerCalendarDate = stayDateToISO(date);
+      render();
+    }
+
+    function applyManagerBookingChanges(bookingId) {
+      const booking = DB.bookings.find(item => item.id === bookingId);
+      if (!booking || !canManageHotel(booking.hotelId) || !['Confirmed', 'Pending'].includes(booking.bookingStatus) || booking.guestStatus === 'Checked In') return;
+      const hotel = DB.hotels.find(item => item.id === booking.hotelId);
+      const checkIn = validateAndSanitizeInput(document.getElementById(`mgr-check-in-${bookingId}`)?.value, 'date');
+      const checkOut = validateAndSanitizeInput(document.getElementById(`mgr-check-out-${bookingId}`)?.value, 'date');
+      const roomTypeId = document.getElementById(`mgr-room-type-${bookingId}`)?.value;
+      const roomType = hotel?.roomTypes.find(item => item.id === roomTypeId && item.isActive !== false);
+      const quantity = Number(document.getElementById(`mgr-room-qty-${bookingId}`)?.value);
+      if (!hotel || !roomType || !Number.isInteger(quantity) || quantity < 1 || quantity > 5 || !isValidStayRange(checkIn, checkOut)) {
+        showToast('تحقق من نوع الغرفة والعدد والتواريخ.', 'Check the room type, quantity, and dates.');
+        return;
+      }
+      const available = getAvailableRoomCount(hotel, roomType, checkIn, checkOut, booking.id);
+      if (available < quantity || roomType.maxCapacity * quantity < Number(booking.adults || 0) + Number(booking.children || 0)) {
+        showToast(`التوفر غير كافٍ لهذه الإقامة (المتاح ${available}).`, `Insufficient availability for this stay (${available} available).`);
+        return;
+      }
+      const nights = calcNights(checkIn, checkOut);
+      const rates = getRoomNightlyRates(hotel, roomType, checkIn, checkOut);
+      const base = rates.reduce((sum, rate) => sum + rate, 0) * quantity;
+      const extraGuests = Math.max(0, Number(booking.adults || 0) + Number(booking.children || 0) - roomType.baseCapacity * quantity);
+      const extra = extraGuests * roomType.extraGuestFee * nights;
+      const taxable = base + extra;
+      const tax = Math.round(taxable * hotel.taxPercent / 100);
+      const service = Math.round(taxable * hotel.serviceFeePercent / 100);
+      const total = taxable + tax + service;
+      const oldBooking = { ...booking, assignedRoomNos: [...(booking.assignedRoomNos || [])], history: [...(booking.history || [])], activity: [...(booking.activity || [])] };
+      booking.history = [...(booking.history || []), { action: 'Manager changed stay or room', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email, previous: { checkIn: booking.checkIn, checkOut: booking.checkOut, roomTypeId: booking.roomTypeId, roomQuantity: booking.roomQuantity, assignedRoomNos: [...(booking.assignedRoomNos || [])], finalTotal: booking.finalTotal } }];
+      booking.checkIn = formatDisplayDate(checkIn);
+      booking.checkOut = formatDisplayDate(checkOut);
+      booking.nights = nights;
+      booking.roomTypeId = roomType.id;
+      booking.roomTypeNameAr = roomType.nameAr;
+      booking.roomTypeNameEn = roomType.nameEn;
+      if (booking.roomTypeId !== oldBooking.roomTypeId || quantity < oldBooking.assignedRoomNos.length) booking.assignedRoomNos = [];
+      else if (oldBooking.assignedRoomNos.some(roomNo => {
+        const physicalRoom = roomType.physicalRooms.find(room => room.roomNo === roomNo);
+        return !physicalRoom || physicalRoom.status !== 'Available'
+          || DB.bookings.some(other => other.id !== booking.id && other.hotelId === hotel.id && other.roomTypeId === roomType.id
+            && isActiveReservation(other) && (other.assignedRoomNos || []).includes(roomNo)
+            && dateRangesOverlap(checkIn, checkOut, other.checkIn, other.checkOut))
+          || (hotel.maintenancePeriods || []).some(period => period.roomTypeId === roomType.id && (!period.roomNo || period.roomNo === roomNo)
+            && dateRangesOverlap(checkIn, checkOut, period.startDate, addStayDays(period.endDate, 1)));
+      })) booking.assignedRoomNos = [];
+      booking.roomQuantity = quantity;
+      booking.baseRateTotal = base;
+      booking.pricePerNight = Math.round(rates.reduce((sum, rate) => sum + rate, 0) / nights);
+      booking.nightlyRateBreakdown = rates.map((rate, index) => ({ date: addStayDays(checkIn, index), rate }));
+      booking.extraGuestTotal = extra;
+      booking.taxAmount = tax;
+      booking.taxPercent = hotel.taxPercent;
+      booking.serviceFeeAmount = service;
+      booking.serviceFeePercent = hotel.serviceFeePercent;
+      booking.finalTotal = total;
+      if (total > oldBooking.finalTotal && ['Paid', 'Partially Refunded'].includes(oldBooking.paymentStatus)) {
+        booking.paymentStatus = 'Pending';
+        booking.holdExpiresAt = Date.now() + 30 * 60 * 1000;
+      } else if (total < oldBooking.finalTotal && ['Paid', 'Partially Refunded'].includes(oldBooking.paymentStatus)) {
+        booking.refundDue = (Number(booking.refundDue) || 0) + oldBooking.finalTotal - total;
+      }
+      booking.activity = [...(booking.activity || []), { action: 'Dates, room, and price updated by manager', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email }];
+      if (!saveDB()) {
+        Object.assign(booking, oldBooking);
+        return;
+      }
+      logAudit('MANAGER_MODIFY_BOOKING', booking.reference, `Changed stay to ${booking.checkIn}-${booking.checkOut}, quantity ${quantity}, total ${total} EGP`);
+      render();
+      showToast('تم تحديث الحجز والسعر والتحقق من التوفر.', 'Booking updated, repriced, and availability validated.');
+    }
+
+    function saveManagerBookingNotes(bookingId) {
+      const booking = DB.bookings.find(item => item.id === bookingId);
+      if (!booking || !canManageHotel(booking.hotelId)) return;
+      const notes = validateAndSanitizeInput(document.getElementById(`mgr-notes-${bookingId}`)?.value || '', 'multiline');
+      const requests = validateAndSanitizeInput(document.getElementById(`mgr-requests-${bookingId}`)?.value || '', 'multiline');
+      if (notes === null || requests === null) {
+        showToast('تعذر حفظ النصوص. تحقق من المحتوى.', 'Could not save the text. Check the content.');
+        return;
+      }
+      const oldNotes = booking.internalNotes;
+      const oldRequests = booking.specialRequests;
+      const oldActivity = booking.activity;
+      const oldHistory = booking.history;
+      booking.history = [...(booking.history || []), { action: 'Internal notes and special requests changed', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email, previous: { internalNotes: oldNotes || '', specialRequests: oldRequests || '' } }];
+      booking.internalNotes = notes;
+      booking.specialRequests = requests;
+      booking.activity = [...(booking.activity || []), { action: 'Internal notes or customer requests updated', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email }];
+      if (!saveDB()) {
+        booking.internalNotes = oldNotes;
+        booking.specialRequests = oldRequests;
+        booking.activity = oldActivity;
+        booking.history = oldHistory;
+        return;
+      }
+      logAudit('MANAGER_BOOKING_NOTES', booking.reference, 'Updated internal notes or special requests');
+      render();
+    }
+
+    function togglePhysicalRoomStatus(hId, rtId, idx, requestedStatus) {
+      const h = DB.hotels.find(x => x.id === hId);
+      const rt = h?.roomTypes.find(x => x.id === rtId);
+      const physicalRoom = rt?.physicalRooms?.[idx];
+      const status = requestedStatus || (physicalRoom?.status === 'Available' ? 'Maintenance' : 'Available');
+      if (!h || !rt || !physicalRoom || !canManageHotel(hId) || !['Available', 'Occupied', 'Maintenance', 'Out of Service'].includes(status)) return;
+      const assignedBookings = DB.bookings.filter(booking => booking.hotelId === hId && booking.roomTypeId === rtId
+        && isActiveReservation(booking) && (booking.assignedRoomNos || []).includes(physicalRoom.roomNo));
+      if (status === 'Occupied' && !assignedBookings.some(booking => booking.guestStatus === 'Checked In')) {
+        showToast('لا يمكن تعيين الغرفة كمشغولة دون تسجيل وصول حجز.', 'A room can only be marked occupied after a guest checks in.');
+        return;
+      }
+      if (['Maintenance', 'Out of Service'].includes(status) && assignedBookings.length) {
+        showToast('الغرفة مرتبطة بحجز نشط. عدّل التخصيص أو استخدم فترة صيانة مؤرخة.', 'The room is assigned to an active booking. Reassign it or use a dated maintenance period.');
+        return;
+      }
+      if (status === 'Available' && assignedBookings.some(booking => booking.guestStatus === 'Checked In')) {
+        showToast('الغرفة مرتبطة بنزيل مسجل الوصول.', 'This room is assigned to a checked-in guest.');
+        return;
+      }
+      const previous = physicalRoom.status;
+      physicalRoom.status = status;
+      if (!saveDB()) {
+        physicalRoom.status = previous;
+        return;
+      }
+      logAudit('UPDATE_PHYSICAL_ROOM_STATUS', `${h.nameEn} ${physicalRoom.roomNo}`, `Changed room status to ${status}`);
+      render();
+    }
+
+    function addPhysicalRoom(hotelId, roomTypeId) {
+      const hotel = DB.hotels.find(item => item.id === hotelId);
+      const roomType = hotel?.roomTypes.find(item => item.id === roomTypeId);
+      const input = document.getElementById(`new-physical-room-${roomTypeId}`);
+      const roomNo = String(input?.value || '').trim();
+      if (!hotel || !roomType || !canManageHotel(hotelId)) return;
+      if (!roomNo || !/^[A-Za-z0-9-]{1,12}$/.test(roomNo)) {
+        showToast('أدخل رقم غرفة صالحاً (حتى 12 حرفاً أو رقماً).', 'Enter a valid room number (up to 12 letters, numbers, or hyphens).');
+        return;
+      }
+      if (roomType.physicalRooms.some(room => room.roomNo.toLowerCase() === roomNo.toLowerCase())) {
+        showToast('رقم الغرفة موجود بالفعل ضمن هذا النوع.', 'That room number already exists in this room type.');
+        return;
+      }
+      const oldCapacity = Number(roomType.inventoryCapacity ?? roomType.totalInventory) || 0;
+      const room = { roomNo, status: 'Available' };
+      roomType.physicalRooms.push(room);
+      roomType.inventoryCapacity = Math.max(oldCapacity, roomType.physicalRooms.length);
+      roomType.totalInventory = roomType.inventoryCapacity;
+      if (!saveDB()) {
+        roomType.physicalRooms.pop();
+        roomType.inventoryCapacity = oldCapacity;
+        roomType.totalInventory = oldCapacity;
+        return;
+      }
+      logAudit('ADD_PHYSICAL_ROOM', `${hotel.nameEn} ${roomNo}`, `Added physical room to ${roomType.nameEn}`);
+      render();
+    }
+
+    function addManagerMaintenancePeriod(hotelId, roomTypeId) {
+      const hotel = DB.hotels.find(item => item.id === hotelId);
+      const roomType = hotel?.roomTypes.find(item => item.id === roomTypeId);
+      if (!hotel || !roomType || !canManageHotel(hotelId)) return;
+      const roomNo = document.getElementById(`maintenance-room-${roomTypeId}`)?.value.trim() || '';
+      const startDate = validateAndSanitizeInput(document.getElementById(`maintenance-start-${roomTypeId}`)?.value, 'date');
+      const endDate = validateAndSanitizeInput(document.getElementById(`maintenance-end-${roomTypeId}`)?.value, 'date');
+      if (!isValidStayRange(startDate, addStayDays(endDate, 1)) || startDate < getTodayISO()
+        || (roomNo && !roomType.physicalRooms.some(room => room.roomNo === roomNo))) {
+        showToast('تحقق من فترة الصيانة ورقم الغرفة.', 'Check the maintenance dates and room number.');
+        return;
+      }
+      const period = { id: `maint-${Date.now()}`, roomTypeId, roomNo, startDate, endDate };
+      hotel.maintenancePeriods = [...(hotel.maintenancePeriods || []), period];
+      if (!saveDB()) {
+        hotel.maintenancePeriods = hotel.maintenancePeriods.filter(item => item.id !== period.id);
+        return;
+      }
+      logAudit('ADD_MAINTENANCE_PERIOD', hotel.nameEn, `${roomType.nameEn} ${roomNo || 'all rooms'} ${startDate}-${endDate}`);
+      render();
+    }
+
+    function removeManagerMaintenancePeriod(hotelId, periodId) {
+      const hotel = DB.hotels.find(item => item.id === hotelId);
+      if (!hotel || !canManageHotel(hotelId)) return;
+      const index = hotel.maintenancePeriods.findIndex(period => period.id === periodId);
+      if (index < 0) return;
+      const [removed] = hotel.maintenancePeriods.splice(index, 1);
+      if (!saveDB()) {
+        hotel.maintenancePeriods.splice(index, 0, removed);
+        return;
+      }
+      logAudit('REMOVE_MAINTENANCE_PERIOD', hotel.nameEn, `Removed maintenance period ${periodId}`);
+      render();
+    }
+
+    function assignPhysicalRoom(bkId) {
+      const booking = DB.bookings.find(item => item.id === bkId);
+      if (!booking || !canManageHotel(booking.hotelId) || booking.bookingStatus !== 'Confirmed' || booking.guestStatus === 'Checked In') return;
+      const hotel = DB.hotels.find(item => item.id === booking.hotelId);
+      const roomType = hotel?.roomTypes.find(item => item.id === booking.roomTypeId);
+      const rawValue = document.getElementById(`mgr-assigned-rooms-${bkId}`)?.value || '';
+      const assignedRoomNos = rawValue.split(',').map(value => value.trim()).filter(Boolean);
+      if (!roomType || assignedRoomNos.length !== booking.roomQuantity || new Set(assignedRoomNos.map(value => value.toLowerCase())).size !== assignedRoomNos.length) {
+        showToast(`خصص ${booking.roomQuantity} أرقام غرف فريدة من نوع الغرفة المحدد.`, `Assign exactly ${booking.roomQuantity} unique room numbers of the selected type.`);
+        return;
+      }
+      const startDate = booking.checkIn;
+      const endDate = booking.checkOut;
+      const selectedRooms = assignedRoomNos.map(roomNo => roomType.physicalRooms.find(room => room.roomNo.toLowerCase() === roomNo.toLowerCase()));
+      const invalid = selectedRooms.some(room => !room || !['Available'].includes(room.status)
+        || (hotel.maintenancePeriods || []).some(period => period.roomTypeId === roomType.id && (!period.roomNo || period.roomNo === room.roomNo)
+          && dateRangesOverlap(startDate, endDate, period.startDate, addStayDays(period.endDate, 1)))
+        || DB.bookings.some(other => other.id !== booking.id && other.hotelId === booking.hotelId && other.roomTypeId === booking.roomTypeId
+          && isActiveReservation(other) && (other.assignedRoomNos || []).includes(room.roomNo)
+          && dateRangesOverlap(startDate, endDate, other.checkIn, other.checkOut)));
+      if (invalid) {
+        showToast('إحدى الغرف غير متاحة أو متعارضة مع حجز/صيانة.', 'A selected room is unavailable or conflicts with a reservation or maintenance period.');
+        return;
+      }
+      const oldRooms = booking.assignedRoomNos;
+      const oldActivity = booking.activity;
+      const oldHistory = booking.history;
+      booking.assignedRoomNos = assignedRoomNos;
+      booking.history = [...(booking.history || []), { action: 'Physical room assignment changed', timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email, previous: [...(oldRooms || [])], assigned: [...assignedRoomNos] }];
+      booking.activity = [...(booking.activity || []), { action: `Physical rooms assigned: ${assignedRoomNos.join(', ')}`, timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email }];
+      if (!saveDB()) {
+        booking.assignedRoomNos = oldRooms;
+        booking.activity = oldActivity;
+        booking.history = oldHistory;
+        return;
+      }
+      logAudit('ASSIGN_ROOM', booking.reference, `Assigned physical rooms ${assignedRoomNos.join(', ')}`);
+      render();
+      showToast(state.lang === 'ar' ? 'تم حفظ تخصيص الغرف.' : 'Physical room assignment saved.');
+    }
+
+    function managerBookingAction(bkId, action) {
+      const booking = DB.bookings.find(item => item.id === bkId);
+      if (!booking || !canManageHotel(booking.hotelId) || !['confirm', 'checkin', 'checkout', 'noshow', 'cancel'].includes(action)) return;
+      const hotel = DB.hotels.find(item => item.id === booking.hotelId);
+      const roomType = hotel?.roomTypes.find(item => item.id === booking.roomTypeId);
+      const today = getTodayISO();
+      const checkIn = stayDateToISO(parseStayDate(booking.checkIn));
+      const checkOut = stayDateToISO(parseStayDate(booking.checkOut));
+      const oldBooking = { ...booking, assignedRoomNos: [...(booking.assignedRoomNos || [])], activity: [...(booking.activity || [])], history: [...(booking.history || [])] };
+      const roomStatuses = (roomType?.physicalRooms || []).map(room => room.status);
+      let successMessage = '';
+      if (action === 'confirm') {
+        if (booking.bookingStatus !== 'Pending' || (booking.paymentMethod === 'Online Simulated' && booking.paymentStatus !== 'Paid')) return;
+        booking.bookingStatus = 'Confirmed';
+        successMessage = state.lang === 'ar' ? 'تم تأكيد الحجز.' : 'Booking confirmed.';
+      } else if (action === 'checkin') {
+        if (booking.bookingStatus !== 'Confirmed' || today < checkIn || today >= checkOut
+          || !roomType || (booking.assignedRoomNos || []).length !== booking.roomQuantity) {
+          showToast('لا يمكن تسجيل الوصول قبل تاريخ الدخول أو دون تخصيص جميع الغرف.', 'Check-in requires an active stay and a physical room for every reserved room.');
+          return;
+        }
+        const assigned = booking.assignedRoomNos.map(roomNo => roomType.physicalRooms.find(room => room.roomNo === roomNo));
+        if (assigned.some(room => !room || room.status !== 'Available')) {
+          showToast('إحدى الغرف المخصصة ليست متاحة.', 'One or more assigned rooms are not available.');
+          return;
+        }
+        assigned.forEach(room => { room.status = 'Occupied'; });
+        booking.guestStatus = 'Checked In';
+        if (booking.paymentMethod === 'Pay at Hotel') booking.paymentStatus = 'Paid';
+        successMessage = state.lang === 'ar' ? 'تم تسجيل وصول النزيل.' : 'Guest checked in.';
+      } else if (action === 'checkout') {
+        if (booking.bookingStatus !== 'Confirmed' || booking.guestStatus !== 'Checked In' || !roomType) return;
+        booking.bookingStatus = 'Completed';
+        booking.guestStatus = 'Checked Out';
+        roomType.physicalRooms.filter(room => booking.assignedRoomNos.includes(room.roomNo)).forEach(room => { room.status = 'Available'; });
+        successMessage = state.lang === 'ar' ? 'تم تسجيل المغادرة وإكمال الحجز.' : 'Guest checked out and booking completed.';
+      } else if (action === 'noshow') {
+        if (booking.bookingStatus !== 'Confirmed' || today < checkIn || today >= checkOut || booking.guestStatus === 'Checked In') return;
+        booking.bookingStatus = 'No Show';
+        booking.guestStatus = 'No Show';
+        successMessage = state.lang === 'ar' ? 'تم تسجيل عدم الحضور.' : 'Booking marked as no-show.';
+      } else if (action === 'cancel') {
+        if (!['Confirmed', 'Pending'].includes(booking.bookingStatus) || booking.guestStatus === 'Checked In') return;
+        booking.bookingStatus = 'Cancelled';
+        booking.guestStatus = 'Cancelled';
+        if (['Paid', 'Partially Refunded'].includes(booking.paymentStatus)) {
+          booking.refundDue = Number(booking.finalTotal) || 0;
+          booking.paymentStatus = 'Refunded';
+        }
+        successMessage = state.lang === 'ar' ? 'تم إلغاء الحجز وتسجيل الاسترداد الكامل.' : 'Booking cancelled with a full refund recorded.';
+      }
+      booking.history = [...(booking.history || []), { action: `Manager action: ${action}`, timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email, previous: { bookingStatus: oldBooking.bookingStatus, guestStatus: oldBooking.guestStatus, paymentStatus: oldBooking.paymentStatus, assignedRoomNos: [...oldBooking.assignedRoomNos] } }];
+      booking.activity = [...(booking.activity || []), { action: `Manager action: ${action}`, timestamp: new Date().toISOString(), actor: state.currentUser.name || state.currentUser.email }];
+      if (!saveDB()) {
+        Object.assign(booking, oldBooking);
+        (roomType?.physicalRooms || []).forEach((room, index) => { room.status = roomStatuses[index]; });
+        return;
+      }
+      logAudit(`MANAGER_BOOKING_${action.toUpperCase()}`, booking.reference, `Updated booking via Manager Dashboard`);
+      render();
+      showToast(successMessage);
     }
 
     function openPhotoGallery(hotelId, kind, roomIdOrIndex, index) {
@@ -4966,34 +5841,38 @@
 
     function addHotelGalleryUrl(hotelId) {
       const input = document.getElementById('hotel-photo-url');
-      const url = input.value.trim();
-      if (!url) return;
+      const url = validateAndSanitizeInput(input?.value?.trim(), 'url');
       const hotel = DB.hotels.find(item => item.id === hotelId);
+      if (!hotel || !canManageHotel(hotelId) || !url) return;
       hotel.images.push(url);
       if (!saveDB()) {
         hotel.images.pop();
         return;
       }
+      logAudit('ADD_HOTEL_PHOTO', hotel.nameEn, 'Added a hotel gallery photo');
       render();
     }
 
     function removeHotelGalleryPhoto(hotelId, index) {
       const hotel = DB.hotels.find(item => item.id === hotelId);
+      if (!hotel || !canManageHotel(hotelId)) return;
       const [removed] = hotel.images.splice(index, 1);
       if (!saveDB()) {
         hotel.images.splice(index, 0, removed);
         return;
       }
+      logAudit('REMOVE_HOTEL_PHOTO', hotel.nameEn, 'Removed a hotel gallery photo');
       render();
     }
 
     function editHotelGalleryPhoto(hotelId, index) {
       const hotel = DB.hotels.find(item => item.id === hotelId);
+      if (!hotel || !canManageHotel(hotelId) || !hotel.images[index]) return;
       const promptText = state.lang === 'ar' ? 'أدخل رابط الصورة الجديد:' : 'Enter the new photo URL:';
       const current = hotel.images[index].startsWith('data:') ? '' : hotel.images[index];
       const replacement = window.prompt(promptText, current);
       if (replacement === null) return;
-      const url = replacement.trim();
+      const url = validateAndSanitizeInput(replacement.trim(), 'url');
       if (!url) {
         showToast('لا يمكن ترك رابط الصورة فارغاً.', 'The photo URL cannot be empty.');
         return;
@@ -5004,21 +5883,24 @@
         hotel.images[index] = previous;
         return;
       }
+      logAudit('UPDATE_HOTEL_PHOTO', hotel.nameEn, 'Updated a hotel gallery photo');
       render();
     }
 
     async function replaceHotelGalleryUpload(event, hotelId, index) {
       const file = event.target.files && event.target.files[0];
       event.target.value = '';
-      if (!file) return;
+      if (!file || !canManageHotel(hotelId)) return;
       try {
         const hotel = DB.hotels.find(item => item.id === hotelId);
+        if (!hotel || !hotel.images[index]) return;
         const previous = hotel.images[index];
         hotel.images[index] = await compressImageFile(file);
         if (!saveDB()) {
           hotel.images[index] = previous;
           return;
         }
+        logAudit('REPLACE_HOTEL_PHOTO', hotel.nameEn, 'Replaced a hotel gallery photo');
         render();
       } catch (error) {
         console.error('Hotel gallery photo replacement failed.', error);
@@ -5029,7 +5911,7 @@
     function beginRoomEdit(hotelId, roomId) {
       const hotel = DB.hotels.find(item => item.id === hotelId);
       const room = hotel?.roomTypes.find(item => item.id === roomId);
-      if (!room) return;
+      if (!room || !canManageHotel(hotelId)) return;
       state.roomEditId = room.id;
       state.roomEditDraft = { ...room };
       state.roomPhotoDraft = [...(room.photos || (room.photo ? [room.photo] : []))];
@@ -5045,7 +5927,7 @@
 
     function saveRoomType(hotelId) {
       const hotel = DB.hotels.find(item => item.id === hotelId);
-      if (!hotel) return;
+      if (!hotel || !canManageHotel(hotelId)) return;
       const nameAr = validateAndSanitizeInput(document.getElementById('room-name-ar').value, 'name');
       const nameEn = validateAndSanitizeInput(document.getElementById('room-name-en').value, 'name');
       const bedsAr = validateAndSanitizeInput(document.getElementById('room-beds-ar').value, 'text');
@@ -5057,12 +5939,15 @@
       const extraGuestFeeValue = validateAndSanitizeInput(document.getElementById('room-extra-fee').value, 'money');
       const basePriceValue = validateAndSanitizeInput(document.getElementById('room-base-price').value, 'money');
       const totalInventoryValue = validateAndSanitizeInput(document.getElementById('room-inventory').value, 'number');
+      const amenitiesValue = validateAndSanitizeInput(document.getElementById('room-amenities')?.value || '', 'multiline');
       const extraGuestFee = Number(extraGuestFeeValue);
       const basePrice = Number(basePriceValue);
       const totalInventory = Number(totalInventoryValue);
+      const amenities = amenitiesValue === null ? null : amenitiesValue.split(',').map(item => item.trim()).filter(Boolean);
+      const isActive = Boolean(document.getElementById('room-active')?.checked);
       const photos = state.roomPhotoDraft.map(photo => validateAndSanitizeInput(photo, 'url'));
       const category = document.getElementById('room-category').value;
-      if (!nameAr || !nameEn || !bedsAr || !bedsEn || descAr === null || descEn === null
+      if (!nameAr || !nameEn || !bedsAr || !bedsEn || descAr === null || descEn === null || amenities === null
         || !photos.length || photos.some(photo => !photo) || !['Room', 'Suite'].includes(category)
         || extraGuestFeeValue === null || basePriceValue === null || totalInventoryValue === null
         || !Number.isInteger(baseCapacity) || !Number.isInteger(maxCapacity) || baseCapacity < 1
@@ -5072,12 +5957,25 @@
         return;
       }
       const existing = state.roomEditId ? hotel.roomTypes.find(item => item.id === state.roomEditId) : null;
+      if (totalInventory < (existing?.physicalRooms?.length || 0)) {
+        showToast('لا يمكن أن يقل المخزون عن عدد الغرف الفعلية المسجلة.', 'Inventory cannot be lower than the number of registered physical rooms.');
+        return;
+      }
+      const activeReservations = DB.bookings.filter(booking => booking.hotelId === hotelId && booking.roomTypeId === existing?.id && isActiveReservation(booking));
+      const peakReserved = activeReservations.reduce((peak, candidate) => Math.max(peak,
+        activeReservations.filter(booking => dateRangesOverlap(candidate.checkIn, candidate.checkOut, booking.checkIn, booking.checkOut))
+          .reduce((count, booking) => count + Math.max(0, Number(booking.roomQuantity) || 0), 0)), 0);
+      if (totalInventory < peakReserved) {
+        showToast(`المخزون لا يمكن أن يقل عن ${peakReserved} غرف محجوزة في فترة متداخلة.`, `Inventory cannot be lower than the ${peakReserved} rooms reserved during an overlapping period.`);
+        return;
+      }
       const room = {
         ...(existing || {}),
         id: existing?.id || `room-${Date.now()}`,
         catalogId: existing?.catalogId || 'custom',
         category,
-        nameAr, nameEn, descAr, descEn, bedsAr, bedsEn, baseCapacity, maxCapacity, extraGuestFee, basePrice, totalInventory,
+        nameAr, nameEn, descAr, descEn, bedsAr, bedsEn, baseCapacity, maxCapacity, extraGuestFee, basePrice,
+        totalInventory, inventoryCapacity: totalInventory, amenities, isActive,
         photos,
         photo: photos[0] || '',
         physicalRooms: existing?.physicalRooms || []
@@ -5090,6 +5988,7 @@
         else hotel.roomTypes.pop();
         return;
       }
+      logAudit(existing ? 'UPDATE_ROOM_TYPE' : 'CREATE_ROOM_TYPE', room.nameEn, `Updated room type at ${hotel.nameEn}; inventory ${totalInventory}`);
       state.roomEditId = null;
       state.roomEditDraft = null;
       state.roomPhotoDraft = [];
@@ -5099,7 +5998,8 @@
 
     function deleteRoomType(hotelId, roomId) {
       const hotel = DB.hotels.find(item => item.id === hotelId);
-      const hasActiveBookings = DB.bookings.some(booking => booking.hotelId === hotelId && booking.roomTypeId === roomId && ['Pending', 'Confirmed'].includes(booking.bookingStatus));
+      if (!hotel || !canManageHotel(hotelId)) return;
+      const hasActiveBookings = DB.bookings.some(booking => booking.hotelId === hotelId && booking.roomTypeId === roomId && isActiveReservation(booking));
       if (hasActiveBookings) {
         showToast('لا يمكن حذف نوع غرفة مرتبط بحجز نشط.', 'A room type with an active booking cannot be deleted.');
         return;
@@ -5111,6 +6011,7 @@
         hotel.roomTypes.splice(index, 0, removed);
         return;
       }
+      logAudit('DELETE_ROOM_TYPE', removed.nameEn, `Deleted room type from ${hotel.nameEn}`);
       if (state.roomEditId === roomId) cancelRoomEdit();
       else render();
     }
@@ -5124,64 +6025,91 @@
 
     function saveHotelPricing(hId) {
       const h = DB.hotels.find(x => x.id === hId);
-      if (!h) return;
+      if (!h || !canManageHotel(hId)) return;
       const multiplier = validateAndSanitizeInput(document.getElementById('mgr-mult').value, 'money');
       const tax = validateAndSanitizeInput(document.getElementById('mgr-tax').value, 'money');
       const service = validateAndSanitizeInput(document.getElementById('mgr-svc').value, 'money');
       const prices = h.roomTypes.map((room, index) => validateAndSanitizeInput(document.getElementById(`rt-price-${index}`)?.value, 'money'));
       if (multiplier === null || tax === null || service === null || prices.some(price => price === null)
-        || Number(multiplier) <= 0 || Number(multiplier) > 10 || Number(tax) > 100 || Number(service) > 100
+        || Number(multiplier) <= 0 || Number(multiplier) > 10 || Number(tax) < 0 || Number(tax) > 100 || Number(service) < 0 || Number(service) > 100
         || prices.some(price => Number(price) <= 0)) {
         showToast('تحقق من معامل السعر والضرائب ورسوم الخدمة والأسعار الأساسية.', 'Check the multiplier, taxes, service fee, and base prices.');
         return;
       }
+      const previous = {
+        specialMultiplier: h.specialMultiplier, taxPercent: h.taxPercent, serviceFeePercent: h.serviceFeePercent,
+        prices: h.roomTypes.map(room => room.basePrice)
+      };
       h.specialMultiplier = Number(multiplier);
       h.taxPercent = Number(tax);
       h.serviceFeePercent = Number(service);
       h.roomTypes.forEach((room, index) => { room.basePrice = Number(prices[index]); });
-      saveDB();
+      if (!saveDB()) {
+        h.specialMultiplier = previous.specialMultiplier;
+        h.taxPercent = previous.taxPercent;
+        h.serviceFeePercent = previous.serviceFeePercent;
+        h.roomTypes.forEach((room, index) => { room.basePrice = previous.prices[index]; });
+        return;
+      }
       logAudit('UPDATE_PRICING', h.nameEn, `Updated room base prices & taxes (${h.taxPercent}% VAT)`);
       render();
       showToast('تم تحديث الأسعار والضرائب بنجاح', 'Pricing and taxes updated');
     }
 
-    function assignPhysicalRoom(bkId) {
-      const b = DB.bookings.find(x => x.id === bkId);
-      const val = document.getElementById(`assign-no-${bkId}`)?.value.trim();
-      if (!val) return;
-      b.assignedRoomNos = [val];
-      saveDB();
-      logAudit('ASSIGN_ROOM', b.reference, `Assigned physical room ${val}`);
+    function addManagerPricingRule(hotelId) {
+      const hotel = DB.hotels.find(item => item.id === hotelId);
+      if (!hotel || !canManageHotel(hotelId)) return;
+      const roomTypeId = document.getElementById('pricing-room-type')?.value;
+      const roomType = hotel.roomTypes.find(item => item.id === roomTypeId && item.isActive !== false);
+      const startDate = validateAndSanitizeInput(document.getElementById('pricing-start-date')?.value, 'date');
+      const endDate = validateAndSanitizeInput(document.getElementById('pricing-end-date')?.value, 'date');
+      const priceValue = validateAndSanitizeInput(document.getElementById('pricing-nightly-price')?.value, 'money');
+      const nightlyPrice = Number(priceValue);
+      if (!roomType || !isValidStayRange(startDate, addStayDays(endDate, 1)) || startDate < getTodayISO()
+        || priceValue === null || !Number.isFinite(nightlyPrice) || nightlyPrice <= 0) {
+        showToast('تحقق من نوع الغرفة والتواريخ والسعر.', 'Check the room type, dates, and nightly price.');
+        return;
+      }
+      const overlaps = (hotel.pricingRules || []).some(rule => rule.roomTypeId === roomTypeId
+        && dateRangesOverlap(startDate, addStayDays(endDate, 1), rule.startDate, addStayDays(rule.endDate, 1)));
+      if (overlaps) {
+        showToast('تتداخل هذه الفترة مع سعر موسمي مسجل لنوع الغرفة.', 'This date range overlaps an existing seasonal rate for this room type.');
+        return;
+      }
+      const rule = { id: `price-${Date.now()}`, roomTypeId, startDate, endDate, nightlyPrice };
+      hotel.pricingRules = [...(hotel.pricingRules || []), rule];
+      if (!saveDB()) {
+        hotel.pricingRules = hotel.pricingRules.filter(item => item.id !== rule.id);
+        return;
+      }
+      logAudit('ADD_SEASONAL_PRICING', hotel.nameEn, `${roomType.nameEn}: ${startDate}-${endDate} at ${nightlyPrice} EGP`);
       render();
-      showToast(`تم تخصيص غرفة رقم ${val}`, `Assigned physical room ${val}`);
     }
 
-    function managerBookingAction(bkId, action) {
-      const b = DB.bookings.find(x => x.id === bkId);
-      if (!b) return;
-      if (action === 'checkin') {
-        if (b.paymentMethod === 'Pay at Hotel') b.paymentStatus = 'Paid';
-        showToast('تم تسجيل وصول النزيل (Check-in)', 'Guest checked in');
-      } else if (action === 'checkout') {
-        b.bookingStatus = 'Completed';
-        showToast('تم تسجيل المغادرة وإكمال الحجز', 'Checked out & Completed');
-      } else if (action === 'noshow') {
-        b.bookingStatus = 'No Show';
-        showToast('تم تسجيل عدم الحضور (No Show)', 'Marked as No Show');
-      } else if (action === 'cancel') {
-        b.bookingStatus = 'Cancelled';
-        if (b.paymentStatus === 'Paid') { b.paymentStatus = 'Refunded'; b.refundDue = b.finalTotal; }
-        showToast('تم إلغاء الحجز من الفندق مع استرداد 100%', 'Hotel cancelled booking with 100% refund');
+    function deleteManagerPricingRule(hotelId, ruleId) {
+      const hotel = DB.hotels.find(item => item.id === hotelId);
+      if (!hotel || !canManageHotel(hotelId)) return;
+      const index = hotel.pricingRules.findIndex(rule => rule.id === ruleId);
+      if (index < 0) return;
+      const [removed] = hotel.pricingRules.splice(index, 1);
+      if (!saveDB()) {
+        hotel.pricingRules.splice(index, 0, removed);
+        return;
       }
-      saveDB();
-      logAudit('MANAGER_BOOKING_' + action.toUpperCase(), b.reference, `Updated booking via Manager Dashboard`);
+      logAudit('REMOVE_SEASONAL_PRICING', hotel.nameEn, `Removed pricing rule ${ruleId}`);
       render();
     }
 
     function updateComplaintStatus(cmpId, status) {
       const c = DB.complaints.find(x => x.id === cmpId);
-      if (c) c.status = status;
-      saveDB();
+      if (!c || !canManageHotel(c.hotelId) || !['Open', 'In Progress', 'Resolved', 'Closed'].includes(status)) return;
+      const previousStatus = c.status;
+      c.status = status;
+      if (!saveDB()) {
+        c.status = previousStatus;
+        return;
+      }
+      logAudit('UPDATE_COMPLAINT_STATUS', c.id, `Changed complaint status to ${status}`);
       render();
     }
 
@@ -5200,6 +6128,10 @@
     function openHotelEditor(hotelId, source) {
       const hotel = hotelId ? DB.hotels.find(item => item.id === hotelId) : null;
       if (hotelId && !hotel) return;
+      if (source === 'manager' && (!state.currentUser
+        || (!state.currentUser.roles.includes('HOTEL_MANAGER') && !state.currentUser.roles.includes('SUPER_ADMIN'))
+        || (hotelId && !canManageHotel(hotelId)))) return;
+      if (source === 'admin' && !state.currentUser?.roles.includes('SUPER_ADMIN')) return;
       if (source === 'admin' && !hotel && !DB.users.some(user => user.roles.includes('HOTEL_MANAGER'))) {
         showToast('أضف مدير فندق أولاً لتعيينه للفندق.', 'Add a hotel manager before creating a hotel.');
         return;
@@ -5455,6 +6387,10 @@
     function saveHotelEditor() {
       const editor = state.hotelEditor;
       if (!editor) return;
+      if (editor.source === 'manager' && (!state.currentUser
+        || (!state.currentUser.roles.includes('HOTEL_MANAGER') && !state.currentUser.roles.includes('SUPER_ADMIN'))
+        || (editor.hotelId && !canManageHotel(editor.hotelId)))) return;
+      if (editor.source === 'admin' && !state.currentUser?.roles.includes('SUPER_ADMIN')) return;
       const nameAr = validateAndSanitizeInput(editor.nameAr, 'name');
       const nameEn = validateAndSanitizeInput(editor.nameEn, 'name');
       const districtAr = validateAndSanitizeInput(editor.districtAr, 'name');
@@ -5731,15 +6667,10 @@
         methods.set(method, entry);
         return methods;
       }, new Map())];
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
       const approvedHotels = adminAnalyticsHotels.filter(hotel => hotel.status === 'Approved');
-      const totalRoomInventory = approvedHotels.reduce((sum, hotel) => sum + hotel.roomTypes.reduce((rooms, room) => rooms + Math.max(0, Number(room.totalInventory) || 0), 0), 0);
-      const occupiedRooms = adminAnalyticsBookings.filter(booking => ['Confirmed', 'Pending'].includes(booking.bookingStatus)).filter(booking => {
-        const checkIn = parseDashboardBookingDate(booking.checkIn);
-        const checkOut = parseDashboardBookingDate(booking.checkOut);
-        return checkIn && checkOut && checkIn <= today && checkOut > today;
-      }).reduce((sum, booking) => sum + Math.max(0, Number(booking.roomQuantity) || 0), 0);
+      const totalRoomInventory = approvedHotels.reduce((sum, hotel) => sum + hotel.roomTypes.reduce((rooms, room) => rooms + Math.max(0, Number(room.inventoryCapacity ?? room.totalInventory) || 0), 0), 0);
+      const occupiedRooms = adminAnalyticsBookings.filter(booking => booking.bookingStatus === 'Confirmed' && booking.guestStatus === 'Checked In')
+        .reduce((sum, booking) => sum + Math.max(0, Number(booking.roomQuantity) || 0), 0);
       const occupancyPercent = totalRoomInventory ? Math.min(100, Math.round(occupiedRooms / totalRoomInventory * 100)) : 0;
       const adminReviews = DB.reviews.filter(review => adminAnalyticsHotelIds.has(review.hotelId));
       const adminAverageRating = adminReviews.length
@@ -7337,6 +8268,7 @@
         message.status = previousStatus;
         return;
       }
+      logAudit(scope === 'admin' ? 'ADMIN_MARK_CONTACT_REPLIED' : 'MANAGER_MARK_CONTACT_REPLIED', message.id, `Marked contact message as replied`);
       render();
     }
 
