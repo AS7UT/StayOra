@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self' https:; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://*.supabase.co; script-src-attr 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: data:; connect-src 'self' https://*.supabase.co wss://*.supabase.co;" />
   <title>StayOra | منصة حجز الفنادق في مصر</title>
-  <!-- Google Fonts: Cairo (Arabic) & Inter (English) -->
+  <!-- Google Fonts: Alexandria (Arabic) & Inter (English) -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800;900&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Alexandria:wght@500;600;700;800;900&family=Inter:wght@500;600;700;800;900&display=swap" rel="stylesheet">
   <style>
     /* ==========================================================================
        1. DESIGN SYSTEM & CSS VARIABLES (NAVY, CRISP WHITE, WARM BEIGE, GOLD)
@@ -24,6 +24,8 @@
       --gold-light: #F5E9C8;
       --ink: #0F172A;
       --ink-muted: #475569;
+      --font-ar: 'Alexandria', sans-serif;
+      --font-en: 'Inter', sans-serif;
       --border: #E2DDD3;
       --success: #047857;
       --success-bg: #D1FAE5;
@@ -48,24 +50,31 @@
     }
 
     html[dir="rtl"] body, html[dir="rtl"] button, html[dir="rtl"] input, html[dir="rtl"] select, html[dir="rtl"] textarea {
-      font-family: 'Cairo', sans-serif;
+      font-family: var(--font-ar);
     }
 
     html[dir="ltr"] body, html[dir="ltr"] button, html[dir="ltr"] input, html[dir="ltr"] select, html[dir="ltr"] textarea {
-      font-family: 'Inter', sans-serif;
+      font-family: var(--font-en);
     }
 
     body {
       background-color: var(--beige);
       color: var(--ink);
       line-height: 1.6;
+      font-weight: 500;
       overflow-x: hidden;
     }
 
     .num {
-      font-family: 'Inter', sans-serif;
+      font-family: var(--font-en);
       font-variant-numeric: tabular-nums;
     }
+
+    h1 { font-weight: 800 !important; }
+    h2, h3, h4, h5, h6 { font-weight: 700 !important; }
+    button { font-weight: 600 !important; }
+    input, select, textarea { font-weight: 500; }
+    label { font-weight: 600 !important; }
 
     a {
       color: inherit;
@@ -272,7 +281,7 @@
       color: var(--white);
       padding: 6px 12px;
       border-radius: 8px;
-      font-weight: 800;
+      font-weight: 700;
       font-size: 12.5px;
       border: 1px solid rgba(255,255,255,0.25);
     }
@@ -418,8 +427,8 @@
     }
     .search-box > .field-group { min-width: 0; }
     .search-box .field-group > div { min-width: 0; }
-    .search-box .field-group > div > select { min-width: 0; flex: 1; padding-inline: 6px; }
-    @media (max-width: 960px) {
+    .search-box .field-group > div > select { min-width: 0; flex: 1; padding-inline: 0; font-size: 12px; }
+    @media (max-width: 1220px) {
       .search-box { grid-template-columns: 1fr 1fr; }
     }
     @media (max-width: 540px) {
@@ -469,7 +478,7 @@
     }
     .section-title {
       font-size: 24px;
-      font-weight: 900;
+      font-weight: 800 !important;
       color: var(--navy);
     }
     .section-sub {
@@ -2747,7 +2756,7 @@
                           <div onclick="readNotif(${safeInlineArgument(n.id)})" style="padding:11px 14px;border-bottom:1px solid var(--border);cursor:pointer;background:${n.read ? 'white' : '#FFFBEB'};">
                             <div style="font-weight:800;font-size:12.5px;">${escapeHTML(isAr ? n.titleAr : n.titleEn)}</div>
                             <div style="font-size:12px;color:var(--ink-muted);margin-top:2px;">${escapeHTML(isAr ? n.bodyAr : n.bodyEn)}</div>
-                            <div class="num" style="font-size:11px;color:#94A3B8;margin-top:4px;">${n.time}</div>
+                            <div class="num" style="font-size:11px;color:var(--ink-muted);margin-top:4px;">${n.time}</div>
                           </div>
                         `).join('')}
                       </div>
@@ -5611,13 +5620,14 @@
             <meta charset="utf-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1" />
             <title>${escapeHtml(reportTitle)} | StayOra</title>
+            <link href="https://fonts.googleapis.com/css2?family=Alexandria:wght@500;600;700;800;900&family=Inter:wght@500;600;700;800;900&display=swap" rel="stylesheet">
             <style>
               *{box-sizing:border-box}
-              body{margin:0;padding:28px;color:#17283f;background:#fff;font:13px/1.5 Cairo,Inter,Arial,sans-serif}
+              body{margin:0;padding:28px;color:#17283f;background:#fff;font-family:${isAr ? 'Alexandria' : 'Inter'},sans-serif;font-size:13px;line-height:1.5;font-weight:500}
               header{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;border-bottom:3px solid #c9a44c;padding-bottom:14px;margin-bottom:18px}
               h1{font-size:23px;margin:0;color:#0b1f3a}
               .brand{font-size:15px;font-weight:800;color:#0b1f3a}
-              .muted{color:#64748b;font-size:11px}
+              .muted{color:#475569;font-size:11px;font-weight:500}
               .summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:18px 0}
               .metric{border:1px solid #dbe1e8;border-radius:8px;padding:12px;background:#f8f6f1}
               .metric strong{display:block;color:#0b1f3a;font-size:17px;margin-top:3px}
