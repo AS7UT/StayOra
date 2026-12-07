@@ -190,11 +190,11 @@
 
     .cms-promo-marquee {
       position: relative;
-      overflow-x: auto;
+      overflow: hidden;
       overflow-y: hidden;
-      scrollbar-width: none;
       width: 100%;
       padding: 4px 0 12px;
+      direction: ltr;
       isolation: isolate;
     }
 
@@ -217,23 +217,27 @@
     .cms-promo-marquee__track {
       display: flex;
       align-items: stretch;
+      flex-wrap: nowrap;
       width: max-content;
-      gap: 18px;
+      gap: 24px;
       direction: ltr;
-      animation: marqueeRTL 42s linear infinite;
+      animation: stayoraInfiniteMarquee var(--cms-promo-duration, 42s) linear infinite;
       will-change: transform;
     }
 
     .cms-promo-marquee:hover .cms-promo-marquee__track,
     .cms-promo-marquee:focus-within .cms-promo-marquee__track { animation-play-state: paused; }
 
-    @keyframes marqueeRTL { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+    @keyframes stayoraInfiniteMarquee { from { transform: translate3d(-50%, 0, 0); } to { transform: translate3d(0, 0, 0); } }
     .cms-promo-marquee--single .cms-promo-marquee__track { animation: marqueeSingle 7s ease-in-out infinite alternate; }
+    .cms-promo-marquee--single .cms-promo-marquee__track { width: 100%; justify-content: center; animation: none; }
+    .cms-promo-marquee--single .cms-promo-marquee__item { flex-basis: min(100%, 960px); max-width: 960px; margin: 0 auto; }
     @keyframes marqueeSingle { from { transform: translateX(0); } to { transform: translateX(-10px); } }
 
     .cms-promo-marquee__item {
-      flex: 0 0 min(82vw, 720px);
+      flex: 0 0 clamp(320px, 42vw, 520px);
       min-width: 0;
+      height: auto;
     }
 
     .cms-promo-marquee__item .cms-promo-card { height: 100%; }
@@ -261,12 +265,12 @@
     .cms-promo-marquee__control:hover { background: var(--beige-dark); }
 
     @media (max-width: 960px) {
-      .cms-promo-marquee__item { flex-basis: min(88vw, 620px); }
+      .cms-promo-marquee__item { flex-basis: clamp(320px, 72vw, 520px); }
     }
 
     @media (max-width: 600px) {
-      .cms-promo-marquee__item { flex-basis: calc(100vw - 32px); }
-      .cms-promo-marquee__track { gap: 12px; animation-duration: 34s; }
+      .cms-promo-marquee__item { flex-basis: clamp(320px, calc(100vw - 32px), 520px); }
+      .cms-promo-marquee__track { gap: 24px; animation-duration: 34s; }
       .cms-promo-card { padding: 16px; }
     }
 
@@ -2698,9 +2702,9 @@
 
     function getOrderedCmsSections({ activeOnly = false } = {}) {
       return DB.settings.customSections
-        .filter(section => !activeOnly || section.visible !== false)
+        .filter(section => !activeOnly || (section.visible !== false && (section.status === 'Active' || section.active !== false)))
         .slice()
-        .sort((a, b) => (Number(a.priority) || 1) - (Number(b.priority) || 1) || (Number(a.order) || 0) - (Number(b.order) || 0));
+        .sort((a, b) => (Number(a.priority) || 999) - (Number(b.priority) || 999) || (Number(a.order) || 0) - (Number(b.order) || 0));
     }
 
     function stepCmsMarquee(direction) {
@@ -3669,9 +3673,10 @@
             </div>`;
           const cards = promoSections.map(renderPromoCard).join('');
           const loopCards = promoSections.length > 1 ? cards + cards : cards;
+          const marqueeDuration = Math.max(18, promoSections.length * 7);
           return `<section class="section" style="background:var(--beige);">
             <div class="container">
-              <div id="cms-promo-marquee-viewport" class="cms-promo-marquee cms-promo-marquee--${promoSections.length > 1 ? 'multi' : 'single'}" aria-label="${escapeHtml(isAr ? 'الأقسام والإعلانات الترويجية' : 'Promotional sections and announcements')}">
+              <div id="cms-promo-marquee-viewport" class="cms-promo-marquee cms-promo-marquee--${promoSections.length > 1 ? 'multi' : 'single'}" style="--cms-promo-duration:${marqueeDuration}s;" aria-label="${escapeHtml(isAr ? 'الأقسام والإعلانات الترويجية' : 'Promotional sections and announcements')}">
                 <div id="cms-promo-marquee-track" class="cms-promo-marquee__track">${loopCards}</div>
                 <div class="cms-promo-marquee__controls" aria-label="${escapeHtml(isAr ? 'التحكم في الإعلانات' : 'Ad controls')}">
                   <button type="button" class="cms-promo-marquee__control" onclick="stepCmsMarquee(-1)" aria-label="${escapeHtml(isAr ? 'الإعلان السابق' : 'Previous ad')}">‹</button>
