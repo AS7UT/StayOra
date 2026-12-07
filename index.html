@@ -812,6 +812,7 @@
     }
     @media (max-width: 920px) {
       .two-col-layout, .sidebar-layout { grid-template-columns: 1fr; }
+      .admin-cms-wide-panel { width: 100%; max-width: 100%; margin-left: 0; grid-column: 1; overflow: hidden; }
     }
 
     .dash-nav {
@@ -1008,10 +1009,29 @@
     .about-overview-card { padding: 28px; margin-bottom: 20px; }
     .about-team-editor { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: 16px; }
     .about-team-fields { min-width: 0; }
-    .admin-cms-wide-panel { width: 100%; min-width: 0; grid-column: 1 / -1; }
+    .admin-cms-wide-panel {
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      margin-left: 0;
+      grid-column: 1 / -1;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      box-sizing: border-box;
+      overflow: hidden;
+    }
     .admin-cms-wide-panel .grid-2,
-    .admin-cms-wide-panel .about-team-fields .grid-2 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
-    .admin-cms-wide-panel input, .admin-cms-wide-panel textarea, .admin-cms-wide-panel select { width: 100%; min-width: 0; }
+    .admin-cms-wide-panel .about-team-fields .grid-2 { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    .admin-cms-wide-panel > .card,
+    .admin-cms-wide-panel .card { width: 100%; min-width: 0; box-sizing: border-box; }
+    .admin-cms-wide-panel > div,
+    .admin-cms-wide-panel > hr { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+    .admin-cms-wide-panel [style*="justify-content:space-between"] { max-width: 100%; overflow-wrap: anywhere; }
+    .admin-cms-wide-panel input, .admin-cms-wide-panel textarea, .admin-cms-wide-panel select { width: 100%; min-width: 0; box-sizing: border-box; }
+    body:has(.admin-cms-wide-panel) .sidebar-layout { grid-template-columns: 1fr; width: 100%; min-width: 0; }
+    body:has(.admin-cms-wide-panel) .sidebar-layout > .dash-nav { flex-direction: row; flex-wrap: wrap; width: 100%; min-width: 0; }
+    body:has(.admin-cms-wide-panel) .sidebar-layout > .dash-nav .dash-tab { flex: 1 1 170px; min-width: 0; }
     .about-team-admin-list { display: grid; gap: 8px; margin-top: 12px; }
     .about-team-admin-item {
       display: flex;
